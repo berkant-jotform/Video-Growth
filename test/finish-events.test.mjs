@@ -197,6 +197,11 @@ test("synthetic notification IDs preserve later retests on the same video", () =
 });
 
 test("does not promote truncated Studio fragments without a resolved identity", () => {
+  assert.equal(isPromotableStudioFinishEvent({
+    rawText: "A/B test inconclusive Supporting All Students as Creators in",
+    channel: "Technology Essentials in Education Podcast",
+    channelId: "UCBJEl0zzmz_r-CRfUam5e9g"
+  }), false);
   assert.equal(
     isPromotableStudioFinishEvent({
       rawText: "A/B test inconclusive How to Desi",
