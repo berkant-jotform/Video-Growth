@@ -234,6 +234,34 @@ test("promotes complete Studio results and resolved accessibility labels", () =>
   );
 });
 
+test("menu-contaminated bell fragments never become finishes even with a video ID", () => {
+  for (const title of [
+    "Vertical AI A All Analytics News Updates",
+    "How to Sync Your Form Submissi All Earn Policy Analytics Ideas News Updates",
+    "How to Add a Bo All Earn Policy Analytics Ideas News Updates"
+  ]) {
+    const rawText = `A/B test performed well for all ${title}`;
+    assert.equal(isLikelyFinishNotification(rawText), false);
+    assert.equal(isPromotableStudioFinishEvent({ rawText, videoId: "UQLgdZbLMMM", channel: "Jotform" }), false);
+  }
+});
+
+test("complete bell text overrides an unrelated cached video title before matching", () => {
+  const event = parseStudioNotification({
+    videoId: "wrong-page-id",
+    videoTitle: "How to Add Appointment Slots to Your Form",
+    rawText: "A/B test performed well for all How to Use Accessibility Enhancer Widget: Results with very similar performance."
+  });
+  assert.equal(event.videoTitle, "How to Use Accessibility Enhancer Widget");
+  assert.equal(notificationTitleMatchesVideoMetadata(event, { title: "How to Add Appointment Slots to Your Form" }), false);
+  assert.equal(matchFinishEventToRun(event, [{ testRunId: "wrong", videoId: "wrong-page-id", videoTitle: "How to Add Appointment Slots to Your Form" }]).run, null);
+  assert.equal(isPromotableStudioFinishEvent(event), true);
+});
+
+test("real titles about analytics and news are retained without a menu-label sequence", () => {
+  assert.equal(isPromotableStudioFinishEvent({ rawText: "A/B test performed well for all How to Analyze News with Analytics: Results with very similar performance." }), true);
+});
+
 test("rejects an unrelated Studio page video while accepting the real notification video", () => {
   const event = {
     videoId: "wrong-video",

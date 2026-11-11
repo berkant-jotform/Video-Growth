@@ -5,8 +5,10 @@ import { recordConnectorEvents, recordDiagnosticLog } from "@/lib/repository.js"
 import { expandConnectorEventInputs } from "@/lib/finish-events.mjs";
 
 export const runtime = "nodejs";
+export const maxDuration = 60;
 
 export async function POST(request) {
+  const started = Date.now();
   try {
     const connectorConfig = await requireConnector(request);
     const body = await request.json();
@@ -35,6 +37,8 @@ export async function POST(request) {
       actorName: body.actorName || body.reviewerInitials || "",
       context: {
         connectorId,
+        startedAt: new Date(started).toISOString(),
+        durationMs: Date.now() - started,
         source: body.source || "studio_bell",
         received: rawEvents.length,
         expanded: events.length,

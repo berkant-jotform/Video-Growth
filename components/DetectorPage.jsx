@@ -1338,10 +1338,9 @@ function DetectorHealthIndicators({ lastSuccessfulScan, connectorStatus = [], co
         ? "Queue has cached data"
         : "Queue is fresh";
   const active = connectorStatus.filter((item) => item.active);
-  const coveredChannels = new Set(active.flatMap((item) => item.channels || []).filter(Boolean));
   const studioTone = active.length ? "ok" : connectorConfigured ? "warn" : "neutral";
   const studioLabel = active.length
-    ? `Studio active · ${coveredChannels.size || active.length} channel${(coveredChannels.size || active.length) === 1 ? "" : "s"}`
+    ? "Extension online"
     : connectorConfigured
       ? "Studio extension offline"
       : "Studio setup needed";
@@ -1558,7 +1557,11 @@ function ExtensionScanReceipt({ connectorStatus, compact = false }) {
   const tabCount = Number(totals.tabs || tabs.length);
   const scopeText = extensionScanScopeText(receipt.scan.scope);
   const rulesText = receipt.scan.runtimeConfigVersion ? ` Rules ${receipt.scan.runtimeConfigVersion}.` : "";
-  const summaryText = `Checked ${tabCount} tab${tabCount === 1 ? "" : "s"}${scopeText ? ` for ${scopeText}` : ""}${receipt.scan.checkedAt ? ` at ${formatDateTime(receipt.scan.checkedAt)}` : ""}.${rulesText} Processed ${processed} signal${processed === 1 ? "" : "s"}: ${received} submitted, ${duplicate} already seen, ${queued} queued for retry, ${ignored} ignored. ${matched} matched, ${unmatched} unregistered.`;
+  const serverReceipt = receipt.connector.serverReceipt;
+  const serverText = queued && serverReceipt?.completedAt
+    ? ` Latest server receipt (${formatDateTime(serverReceipt.completedAt)}): ${Number(serverReceipt.received || 0)} received, ${Number(serverReceipt.matched || 0)} matched, ${Number(serverReceipt.unmatched || 0)} unregistered. Confirmation of the browser's pending batch is still unavailable.`
+    : "";
+  const summaryText = `Checked ${tabCount} tab${tabCount === 1 ? "" : "s"}${scopeText ? ` for ${scopeText}` : ""}${receipt.scan.checkedAt ? ` at ${formatDateTime(receipt.scan.checkedAt)}` : ""}.${rulesText} Browser report for ${processed} signal${processed === 1 ? "" : "s"}: ${received} submitted, ${duplicate} already seen, ${queued} awaiting delivery confirmation, ${ignored} ignored. ${matched} matched, ${unmatched} unregistered.${serverText}`;
   if (compact) {
     return (
       <details className={`extension-scan-receipt compact ${tone}`} open={Boolean(found || failed || diagnosisWarn)}>
@@ -3197,8 +3200,7 @@ function dateOnlyText(value) {
 function connectorSummary(items = []) {
   const active = items.filter((item) => item.active);
   if (!active.length) return "Studio extension offline";
-  const channels = new Set(active.flatMap((item) => item.channels || []));
-  return `Studio active · ${channels.size} channel${channels.size === 1 ? "" : "s"}`;
+  return "Extension online · See channel coverage below";
 }
 
 function latestExtensionScanReceipt(items = []) {
