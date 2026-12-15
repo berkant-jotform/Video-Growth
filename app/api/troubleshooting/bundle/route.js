@@ -10,6 +10,7 @@ import {
   summarizeQueue
 } from "@/lib/repository.js";
 import { APP_VERSION, LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
+import { scanEntry } from "@/lib/check-activity.mjs";
 
 export const runtime = "nodejs";
 
@@ -36,11 +37,18 @@ export async function GET() {
       },
       config: { configured: publicConfig(config).configured },
       scans: {
+        latestCheck: lastScan ? scanEntry(lastScan) : null,
         lastScan,
         lastSuccessfulScan
       },
       connectorStatus: connectorStatus.map(safeConnectorStatus),
       queue: {
+        unresolved: queue.filter(run => run.queueStatus === "possible_finish").map(run => ({
+          title: run.videoTitle, channel: run.channel, reason: run.caseReason,
+          recommendation: run.recommendation, verification: run.verificationStatus,
+          candidates: run.candidateRanges?.map(({decision, ...candidate}) =>
+            ({ ...candidate, decision: decision ? { label: decision.label, at: decision.at } : null }))
+        })),
         summary: summarizeQueue(queue),
         samples: queue.slice(0, 80).map(safeRunSample)
       },

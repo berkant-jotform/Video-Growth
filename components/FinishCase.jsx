@@ -21,7 +21,9 @@ export function CaseFacts({ run, compact = false }) {
   const shared = run.queueStatus === "possible_finish" && run.candidateRanges?.length > 1 &&
     studioDestination(run).includes("/video/");
   return <div className="fc-facts">
-    <p>{shared ? `${run.candidateRanges.length} tests on this video could match.` : run.caseReason || (run.queueStatus === "possible_finish"
+    <p>{compact && run.recommendation ?
+      <span className="fc-suggestion" title={run.recommendation.reason}>Suggested: <b>{run.recommendation.action}</b></span> :
+      shared ? `${run.candidateRanges.length} tests on this video could match.` : run.caseReason || (run.queueStatus === "possible_finish"
       ? "The finish has not been matched to a unique test." : run.signalResolution?.reason || "Finish confirmed.")}</p>
     <span>
       {run.verificationStatus === "pending" || !compact ? <strong>{verification[run.verificationStatus] || (confirmed ? "Confirmed finish" : "Unverified")}</strong> : null}

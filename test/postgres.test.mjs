@@ -530,6 +530,24 @@ test("unlinked bells navigate to the shared video only when candidate tests agre
   }
 });
 
+test("previous reviewer details follow the logical test, exclude undone changes and never leak free text", async () => {
+  await repo.lastScanRun();
+  await sql`INSERT INTO logical_tests(test_id) VALUES ('decision-copy')`;
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+    row_number,test_type,status,channel) VALUES
+    ('copy-a','decision-copy','abc12345678','title','copies','A',2,'title','source_removed','Apps'),
+    ('copy-b','decision-copy','abc12345678','title','copies','B',9,'title','sheet_marked_done','Apps')`;
+  await sql`INSERT INTO test_actions(action_id,test_id,test_run_id,action,actor_name,created_at,note,undone_at) VALUES
+    ('prior-copy','decision-copy','copy-a','NO_CLEAR','QA','2026-01-03',${"Review reason: Not enough impressions\nPRIVATE"},null),
+    ('undone-copy','decision-copy','copy-b','B','XX','2026-01-04','',now())`;
+  const candidate=(await repo.listFinishSignalMatchCandidates()).find(r=>r.testRunId==="copy-b");
+  assert.equal(candidate.reviewerDecision.label,"Not enough impressions");
+  assert.equal(candidate.reviewerDecision.actor,"QA");
+  assert.doesNotMatch(JSON.stringify(candidate),/PRIVATE/);
+  await sql`DELETE FROM test_runs WHERE test_id='decision-copy'`;
+  await sql`DELETE FROM logical_tests WHERE test_id='decision-copy'`;
+});
+
 test("fresh bell on a closed, undated attempt: one shared case, reviewer wins over late worker, undo and replay",async () => {
   process.env.SESSION_SECRET = crypto.randomUUID();
   const {listInbox}=await import("../lib/inbox.js");

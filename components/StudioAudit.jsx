@@ -26,7 +26,7 @@ export function isStudioAudit(data) {
 
 function timestamp(value) {
   return value && <time dateTime={value}>{new Date(value).toLocaleString(undefined,{
-    month:"short",day:"numeric",hour:"numeric",minute:"2-digit"
+    month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",timeZone:"Europe/Istanbul"
   })}</time>;
 }
 
@@ -89,12 +89,15 @@ export default function StudioAudit({audit}) {
       <p role="status">No channel readings yet.</p>}
 
     {examples.length>0 && <>
-      <h3>Issue examples</h3>
+      <h3>Notifications to check</h3>
       {examples.map(({channel,title,issue,firstSeenAt},index)=>
         <div className="audit-example" key={[channel,firstSeenAt,index].join(":")}>
           <strong>{title || "Untitled notification"}</strong>
           <p><em>{issue.replaceAll("_"," ")}</em> · {channel}
             {firstSeenAt && <> · First seen {timestamp(firstSeenAt)}</>}</p>
+          <p>{issue === "uncertain" ? "The notification was seen, but its date or test match is unclear. Check History before recording another result." :
+            issue === "unlinked" ? "Saved without a matching test. Check Possible finishes and History for this title." :
+            "No matching delivery after two hours. Check the channel in Studio and retry the bell check."}</p>
         </div>)}
     </>}
   </section>;

@@ -26,7 +26,7 @@ function Entry({event}) {
   async function copyDetails() {
     try {
       await navigator.clipboard.writeText([event.kind+" · "+label, event.id, event.at, scope(event),
-        ...event.facts,...event.issues.map(i=>i.title)].join("\n"));
+        ...event.facts,...event.issues.map(i=>[i.title, i.channels?.join(", "), i.fix].filter(Boolean).join(": "))].join("\n"));
       setCopy("Copied");
     } catch {setCopy("Select the reference to copy it manually.");}
   }
@@ -42,6 +42,10 @@ function Entry({event}) {
       {event.issues.map(issue=><div className="event-issue" key={issue.title}>
         <strong>{issue.title}{issue.channels?.length ? ": "+issue.channels.join(", ") : ""}</strong>
         <p>{issue.fix}</p>
+        {issue.sources?.length > 0 && <details>
+          <summary>{issue.kind === "yearless" ? "Example source rows" : "Affected tabs by row count"}</summary>
+          {issue.sources.map((source,index) => <p key={index}>{source}</p>)}
+        </details>}
         {issue.href && <a href={issue.href}>Open {issue.href.slice(1)}</a>}
       </div>)}
       <details><summary>Check reference</summary>

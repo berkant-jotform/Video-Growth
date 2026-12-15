@@ -7059,6 +7059,37 @@ select,
 .fc-attempt b { font-weight:600; }
 .fc-attempt span { grid-column:2; color:var(--muted); font-variant-numeric:tabular-nums; }
 .fc-attempt em { grid-column:2; font-style:normal; color:var(--green); }
+.fc-suggestion b { color:var(--text); font-weight:600; }
+.fc-comparison {
+  display:grid; gap:14px; min-width:0; font-size:13px; line-height:1.45;
+  overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+}
+.drawer .fc-comparison { margin-bottom:18px; }
+.fc-comparison p, .fc-comparison dl, .fc-comparison dd { margin:0; }
+.fc-reason {
+  --recommend:var(--blue);
+  padding:10px 13px; border-left:3px solid var(--recommend);
+  background:color-mix(in srgb,var(--recommend) 7%,var(--surface));
+}
+.fc-reason[data-handled="true"] { --recommend:var(--green); }
+.fc-reason strong { display:flex; align-items:center; gap:7px; color:var(--recommend); margin-bottom:4px; font-size:14px; }
+.fc-comparison dl { display:grid; gap:5px; }
+.fc-comparison dl div { display:grid; grid-template-columns:minmax(92px,29%) minmax(0,1fr); gap:10px; }
+.fc-comparison :is(dt,small), .fc-record > p, .fc-record header span { color:var(--muted); }
+.fc-comparison small { font-size:12px; }
+.fc-record { border-top:1px solid var(--border); padding-top:12px; min-width:0; }
+.fc-record header { display:flex; flex-wrap:wrap; align-items:baseline; gap:5px 9px; }
+.fc-record header strong { font-size:15px; }
+.fc-record header b { color:var(--blue); font-size:12px; }
+.fc-record header span { margin-left:auto; font-size:12px; }
+.fc-record > p { margin:4px 0 9px; }
+.fc-record details { margin-top:7px; }
+.fc-record summary { cursor:pointer; color:var(--blue); font-weight:550; }
+.fc-record details p { margin-top:4px; }
+.fc-record .fc-disagreement { color:var(--amber); }
+.scan-notes { font-size:13px; color:var(--muted); overflow-wrap:anywhere; }
+.scan-notes summary { cursor:pointer; padding:6px 0; }
+.scan-notes li { margin-bottom:6px; }
 @media (min-width: 940px) {
   .fc-board { grid-template-columns: minmax(0, 1fr) minmax(356px, 35%); grid-template-rows:auto auto; gap:10px 24px; align-content:center; }
   .fc-board .fc-summary { grid-row:1 / 3; align-self:center; }

@@ -17,7 +17,7 @@ export default function FinishEvidence({ run, compact = false }) {
             <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
           ))}
         </dl>
-        {run.candidateRanges?.length > 0 && <div className="fc-alternatives">
+        {!run.recommendation && run.candidateRanges?.length > 0 && <div className="fc-alternatives">
           <strong>Possible matches</strong>
           {run.candidateRanges.map((row, index) => <div key={index} className="fc-attempt">
             <b>{row.testType === "title" ? "Title" : row.testType === "thumbnail" ? "Thumbnail" : "Test"} {index + 1}</b>

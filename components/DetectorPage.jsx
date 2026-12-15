@@ -27,7 +27,7 @@ import { Activity, CircleHelp, LayoutGrid, Rows3, Settings2 } from "lucide-react
 import CheckActivity from "./CheckActivity.jsx";
 import FinishEvidence from "./FinishEvidence.jsx";
 import { evidenceResultLabel, resultSource } from "@/lib/finish-evidence.mjs";
-import { scanAdvice, staleScan } from "@/lib/check-activity.mjs";
+import { refreshWarning, scanAdvice, staleScan } from "@/lib/check-activity.mjs";
 import { studioDestination } from "@/lib/studio-url.mjs";
 import { StudioPulse, ReviewMetrics } from "@/components/StudioPulse.jsx";
 import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
@@ -48,6 +48,7 @@ import { matchesDetectorSearch } from "@/lib/detector-filters.mjs";
 import { countNewToday, HISTORICAL_MANUAL_DAYS, istanbulDay, manualCheckView, matchesFinishWindow } from "@/lib/detector-dates.mjs";
 import { reviewChannel, reviewKey, reviewVariants, scopedTests } from "@/lib/review-session.mjs";
 import { CaseControls, CaseFacts, PossibleCard } from "@/components/FinishCase.jsx";
+import CaseHistory from "@/components/CaseHistory.jsx";
 import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { pruneChannelFilters } from "@/lib/scan-scope.mjs";
 import {
@@ -156,7 +157,7 @@ export default function DetectorPage({ session }) {
   const caseRetry = useRef(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [scanInfo, setScanInfo] = useState("");
+  const [scanInfo, setScanInfo] = useState([]);
   const [selected, setSelected] = useState(null);
   const [modalRun, setModalRun] = useState(null);
   const [modalInitialAction, setModalInitialAction] = useState("");
@@ -588,7 +589,7 @@ export default function DetectorPage({ session }) {
     setScanning(true);
     setError("");
     setNotice("");
-    setScanInfo("");
+    setScanInfo([]);
     setLastScan({
       scanId: requestedScanId,
       startedAt: optimisticStartedAt,
@@ -617,7 +618,7 @@ export default function DetectorPage({ session }) {
       const payload = await response.json();
       if (payload.cancelled) {
         setNotice(payload.message || "Scan stopped safely. The existing queue remains available.");
-        setScanInfo("");
+        setScanInfo([]);
         await refresh();
         return { ok: false, cancelled: true, payload };
       }
@@ -629,10 +630,10 @@ export default function DetectorPage({ session }) {
         return { ok: false, error: payload.error || "Scan failed." };
       }
       if (payload.warnings?.length) {
-        setNotice(`Refresh completed with ${payload.warnings.length} warning${payload.warnings.length === 1 ? "" : "s"}. ${scanAdvice(payload.warnings)[0].fix}`);
+        setNotice(refreshWarning(payload.warnings));
       }
       if (payload.notices?.length) {
-        setScanInfo(payload.notices.slice(0, 3).join(" "));
+        setScanInfo(payload.notices);
       }
       onDashboardRead?.();
       const read = await refresh({ notify: true });
@@ -1489,7 +1490,9 @@ export default function DetectorPage({ session }) {
 
         {error ? <div className="error-banner" role="alert">{error} <button className="quiet-button" disabled={loading || scanBusy} onClick={() => refresh()}>Reload inbox</button></div> : null}
         {notice ? <div className="warning-banner" role="status">{notice} <button className="quiet-button" onClick={()=>setActivity(true)}>Activity</button></div> : null}
-        {scanInfo ? <div className="info-banner">{scanInfo}</div> : null}
+        {scanInfo.length > 0 && <details className="scan-notes"><summary>Scan notes ({scanInfo.length})</summary>
+          <ul>{scanInfo.map((message, index) => <li key={index}>{message}</li>)}</ul>
+        </details>}
         {firstLoad ? <div className="queue-loading" role="status" aria-label="Loading queue"><i/><i/><i/></div> : null}
         {!loading && lastRead && filtered.length === 0 ? (
           <div className="empty-state queue-empty-state">
@@ -2688,9 +2691,10 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
       </a>
       {run.caseId && (possible || (run.queueStatus === "confirmed_finished" && run.finishEventId)) && <>
         <CaseFacts run={run}/>
+        <CaseHistory run={run}/>
         <CaseControls key={run.caseId + ":" + run.caseRevision} run={run} busy={Boolean(quickSaving)} onResolve={onResolve}/>
       </>}
-      <FinishEvidence run={run} />
+      <FinishEvidence run={run} compact={possible} />
       <div className="detail-grid">
         <Info label="Video ID" value={destination.includes("/video/") ? run.videoId || run.verificationVideoId : "Not identified"} />
         {run.duplicateCount ? <Info label="Merged copies" value={`${run.duplicateCount + 1} equivalent sheet rows`} /> : null}

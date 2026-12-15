@@ -7,6 +7,7 @@ import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, 
 import AppShell from "@/components/AppShell.jsx";
 import FinishEvidence from "@/components/FinishEvidence.jsx";
 import { CaseControls, CaseFacts } from "@/components/FinishCase.jsx";
+import CaseHistory from "@/components/CaseHistory.jsx";
 import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { evidenceTiming } from "@/lib/finish-evidence.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
@@ -417,6 +418,7 @@ export default function ReviewSessionPage({ session }) {
 
               <section className="rs-choices" aria-label="Review decision">
                 {possible && <div className="rs-choices-title"><h3>Resolve this signal</h3></div>}
+                {possible && <CaseHistory run={run}/>}
                 {!possible && <>
                 {run.evidenceDisputed || conflict ? (
                   <div className="rs-message rs-warning">
