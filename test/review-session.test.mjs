@@ -2,11 +2,33 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, reviewCursor, reviewKey,
-  retainedReviewSkips, reviewSession, reviewTiming, reviewVariants
+  retainedReviewSkips, reviewSession, reviewTiming, reviewVariants, reviewOutcomeGuidance, reviewVideoPreview
 } from "../lib/review-session.mjs";
 
 const pending = (testRunId, overrides = {}) => ({
   testRunId, channel: "Apps", testType: "title", queueStatus: "confirmed_finished", ...overrides
+});
+
+test("review guidance distinguishes a descriptive lead from insufficient evidence", () => {
+  const item = pending("guide", {result:"inconclusive", resultEvidence:"studio_explicit",
+    watchTimeShare:{A:0.45,B:0.55}});
+  assert.match(reviewOutcomeGuidance(item), /Consider B: highest watch-time share/);
+  assert.match(reviewOutcomeGuidance({...item,inconclusiveReason:"insufficient_impressions"}), /A is the usual choice/);
+  for (const changes of [{result:"performed_same"}, {result:"winner"}, {evidenceDisputed:true},
+    {resultEvidence:"sheet_explicit"}, {watchTimeShare:{A:0.55,B:null}}, {watchTimeShare:{A:0.5,B:0.5}},
+    {watchTimeShare:{A:0.40,B:0.45}}, {configuredVariantCount:3}]) {
+    assert.equal(reviewOutcomeGuidance({...item,...changes}), "");
+  }
+});
+
+test("candidate preview survives confirmation without changing video identity", () => {
+  const item = pending("chatbot", {verificationVideoId:"krJaN6fP6uw", videoId:"",
+    inspectionThumbnailUrl:"https://i.ytimg.com/vi/krJaN6fP6uw/maxresdefault.jpg"});
+  assert.deepEqual(reviewVideoPreview(item), {src:item.inspectionThumbnailUrl,candidate:true});
+  assert.deepEqual(reviewVideoPreview({...item,currentYoutubeThumbnailUrl:"verified"}), {src:"verified",candidate:false});
+  assert.equal(reviewVideoPreview({...item,verificationVideoId:""}), null);
+  assert.equal(reviewVideoPreview({...item,videoId:"other000001"}), null);
+  assert.equal(item.videoId, "");
 });
 
 test("a mismatched metadata label cannot put the same test in two review channels", () => {

@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { displayInconclusiveReason } from "../lib/result-semantics.mjs";
 import { explicitOutcomeAction } from "../lib/queue-status.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "../lib/review-outcomes.mjs";
+import { reviewOutcomeGuidance } from "../lib/review-session.mjs";
 
 const require = createRequire(import.meta.url);
 const { core, presetReact } = require("next/dist/compiled/babel/bundle");
@@ -15,10 +16,19 @@ const src = await readFile(new URL("../components/OutcomePicker.jsx", import.met
 const { code } = core().transformSync(src.replace(/^import [^;]+;/gm, "").replace(/^export (default )?/gm, ""),
   { configFile:false, babelrc:false, presets:[presetReact()] });
 const { OutcomePicker, reportedOutcome } = vm.runInNewContext(code + "\n({ OutcomePicker, reportedOutcome })",
-  { React, ...require("lucide-react"), displayInconclusiveReason, explicitOutcomeAction, reviewActionLabel });
+  { React, ...require("lucide-react"), displayInconclusiveReason, explicitOutcomeAction, reviewActionLabel, reviewOutcomeGuidance });
 const render = props => renderToStaticMarkup(React.createElement(OutcomePicker, props));
 const run = { queueStatus:"confirmed_finished", resultEvidence:"studio_explicit", result:"inconclusive",
   inconclusiveReason:"insufficient_views" };
+
+test("team guidance is visible but does not select an outcome", () => {
+  assert.match(render({run}), /A is the usual choice/);
+  const html = render({ run: {...run,inconclusiveReason:"",watchTimeShare:{A:0.43,B:0.57}}, variants:["A","B"] });
+  assert.match(html, /Consider B: highest watch-time share \(57\.0%\)/);
+  assert.match(html, /aria-label="Use variant"/);
+  assert.match(html, /<details class="op-alternatives"><summary>Close without choosing a variant/);
+  assert.doesNotMatch(html, /aria-pressed="true"/);
+});
 
 test("a reported outcome is a hint, never the reviewer selection", () => {
   const html = render({ run });

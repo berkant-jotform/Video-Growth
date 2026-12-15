@@ -16,6 +16,9 @@
 }
 .op-label { color:var(--text); font-size:13px; font-weight:500; }
 .op-short { --op-color:var(--amber); }
+.op-guidance { margin:0; color:var(--muted); font-size:13px; line-height:1.45; }
+.op-alternatives summary { color:var(--muted); font-size:13px; cursor:pointer; padding:5px 0; }
+.op-alternatives > div { display:grid; gap:9px; margin-top:6px; }
 .op-decision { --op-color:var(--green); }
 .op-extra { --op-color:var(--muted); grid-template-columns:1fr; }
 .op-variants .op-choice { --op-color:var(--option-accent); font-size:15px; font-weight:700; }

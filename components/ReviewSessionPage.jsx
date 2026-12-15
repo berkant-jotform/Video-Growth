@@ -14,7 +14,7 @@ import OutcomePicker, { reportedOutcome } from "@/components/OutcomePicker.jsx";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, reviewChannel, reviewCursor,
   REVIEW_TYPES as TYPES, reviewType,
-  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants
+  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants, reviewVideoPreview
 } from "@/lib/review-session.mjs";
 import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
@@ -150,7 +150,7 @@ export default function ReviewSessionPage({ session }) {
 
   useEffect(() => {
     if (!nextRun || typeof window === "undefined") return;
-    [nextRun.currentYoutubeThumbnailUrl, ...Object.values(nextRun.thumbnailPreviews || {})].filter(Boolean).forEach((src) => {
+    [reviewVideoPreview(nextRun)?.src, ...Object.values(nextRun.thumbnailPreviews || {})].filter(Boolean).forEach((src) => {
       const image = new window.Image();
       image.src = src;
     });
@@ -432,7 +432,8 @@ export default function ReviewSessionPage({ session }) {
                   </div>
                 ) : null}
                 <div className="rs-choices-title">
-                  <h3>Record outcome</h3>
+                  <h3>{verified && run.resultEvidence === "studio_explicit" &&
+                    ["inconclusive", "performed_same"].includes(run.result) ? "Which variant will you use?" : "Record outcome"}</h3>
                   {variants.some((slot) => formatReviewShare(run.watchTimeShare?.[slot])) ? <span>Watch time share</span> : null}
                 </div>
                 <div role="group" aria-label="Select variant" className={`rs-variants${gallery ? " rs-gallery" : ""}`}>
@@ -518,10 +519,12 @@ function ReviewChannel({ run }) {
 }
 
 function VideoPreview({ run }) {
-  const src = run.currentYoutubeThumbnailUrl || (run.queueStatus === "possible_finish" && run.inspectionThumbnailUrl);
+  const { src, candidate } = reviewVideoPreview(run) || {};
   const [failed, setFailed] = useState("");
   if (!src || src === failed) return null;
-  return <img className="rs-thumbnail" src={src} alt="Current YouTube thumbnail" onError={() => setFailed(src)}/>;
+  const image = <img className="rs-thumbnail" src={src}
+    alt={candidate ? "Candidate video's thumbnail" : "Current YouTube thumbnail"} onError={() => setFailed(src)}/>;
+  return candidate ? <figure className="rs-candidate-preview">{image}<figcaption>Candidate video preview</figcaption></figure> : image;
 }
 
 function VariantPreview({ src, slot }) {
