@@ -1,7 +1,9 @@
-export const EXTENSION_VERSION = "1.1.0";
-export const PARSER_VERSION = "structured-notifications-v1";
+export const EXTENSION_VERSION = "2.0.0";
+export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({
+  channelReceipts: true,
+  structuredStatus: true,
   durableJobs: true,
   acknowledgedOutbox: true,
   ownedWatchers: true,
@@ -17,21 +19,29 @@ export const EXTENSION_CAPABILITIES = Object.freeze({
 export const JOB_TERMINAL_STATUSES = new Set(["completed", "partial", "failed", "cancelled"]);
 
 export function stableEventKey(event = {}) {
-  const identity = [
-    cleanId(event.notificationId),
-    cleanId(event.videoId),
-    cleanId(event.channelId),
-    normalizeText(event.videoTitle),
-    normalizeOutcome(event.detectedOutcome),
-    normalizeNotificationText(event.rawText || event.text)
-  ].join("|");
-  return `evt_${fnv1a(identity)}`;
+  const id = cleanId(event.notificationId);
+  const channel = cleanId(event.channelId) || channelKey(event.channel);
+  if (id && !/^(synthetic|aria|page|dom|text):/i.test(id)) {
+    return JSON.stringify(["native", channel, event.notificationId, event.testType || "", normalizeOutcome(event.detectedOutcome)]);
+  }
+  // A verified status interval is stronger evidence than identical bell copy.
+  if (event.source === "studio_page_status" && event.verifiedStatusElement === true) {
+    return JSON.stringify(["status", channel, event.videoId || "", event.testType || "", normalizeText(event.rawText)]);
+  }
+  const age = String(event.notificationAge?.label || event.notificationAge || "");
+  const match = age.match(/^(\d+) (minute|hour|day|week|month)s? ago$/i);
+  const observed = Date.parse(event.observedAt);
+  const unit = { minute: 60, hour: 3600, day: 86400, week: 604800, month: 2592000 };
+  const estimated = match && new Date(observed - Number(match[1]) * unit[match[2].toLowerCase()] * 1000);
+  const estimate = estimated && Number.isFinite(estimated.getTime()) ? estimated.toISOString().slice(0, 10) : "";
+  return JSON.stringify(["v2", channel, event.videoId || "", event.testType || "",
+    normalizeNotificationText(event.rawText || event.text || event.videoTitle || id),
+    normalizeOutcome(event.detectedOutcome), event.occurredAt || estimate]);
 }
 
 export function normalizeNotificationText(value) {
   return normalizeText(value)
-    .replace(/\b\d+\s+(?:minute|hour|day|week|month)s?\s+ago\b/g, "")
-    .replace(/\b(?:today|yesterday|this week|older)\b/g, "")
+    .replace(/\s+(?:\d+\s+(?:minute|hour|day|week|month)s?\s+ago|today|yesterday|this week|older)$/i, "")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 500);
@@ -39,17 +49,17 @@ export function normalizeNotificationText(value) {
 
 export function normalizeChannels(value) {
   const input = Array.isArray(value) ? value : String(value || "").split(/[\n,]/);
-  return Array.from(new Set(input.map((item) => String(item || "").trim()).filter(Boolean))).slice(0, 30);
+  return Array.from(new Set(input.map((item) => String(item || "").trim()).filter(Boolean)));
 }
 
 export function channelKey(value) {
-  return normalizeText(value).replace(/[^a-z0-9]+/g, "");
+  return normalizeText(value).replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 export function channelIdentityMatches(left = {}, right = {}) {
   const leftId = cleanId(left.channelId || left.id);
   const rightId = cleanId(right.channelId || right.id);
-  if (leftId && rightId) return leftId.toLowerCase() === rightId.toLowerCase();
+  if (leftId && rightId) return leftId === rightId;
   const leftName = channelKey(left.channel || left.label || left.name);
   const rightName = channelKey(right.channel || right.label || right.name);
   return Boolean(leftName && rightName && leftName === rightName);
@@ -100,7 +110,7 @@ export function recentlySeenEvent(cache, event = {}, now = Date.now(), ttlMs = 1
 
 export function finalJobStatus(coverage = [], cancelled = false) {
   if (cancelled) return "cancelled";
-  if (!coverage.length) return "completed";
+  if (!coverage.length) return "partial";
   return coverage.every((item) => item.status === "checked") ? "completed" : "partial";
 }
 
@@ -134,11 +144,59 @@ function cleanId(value) {
   return String(value || "").trim().slice(0, 160);
 }
 
-function fnv1a(value) {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
+export function studioChannelId(url) {
+  return String(url || "").match(/^https:\/\/studio\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{10,})(?:[/?#]|$)/)?.[1] || "";
+}
+
+export function watcherId(target) {
+  const urlId = studioChannelId(target?.url);
+  const id = cleanId(target?.channelId);
+  if (id && urlId && id !== urlId) return "";
+  return urlId || (/^UC[A-Za-z0-9_-]{10,}$/.test(id) ? id : "");
+}
+
+export function expectedChannel(channel, targets = []) {
+  if (/^UC[\w-]{10,}$/.test(channel)) return targets.some(target => watcherId(target) === channel) ? channel : "";
+  const key = channelKey(channel);
+  if (!key) return "";
+  const ids = new Set(targets.filter(target =>
+    channelKey(target?.label || target?.channel) === key).map(watcherId).filter(Boolean));
+  return ids.size === 1 ? [...ids][0] : "";
+}
+
+// A receipt describes one requested channel, never a guess based on a tab title.
+export function channelReceipts(tabs, { scanId, jobId = "", scope, watcherTabs, pending = [] }) {
+  return normalizeChannels(scope.channels).map(channel => {
+    const expectedChannelId = expectedChannel(channel, watcherTabs);
+    const related = tabs.filter(tab => expectedChannelId &&
+      (tab.expectedChannelId || tab.diagnostics?.channelId) === expectedChannelId);
+    const verified = related.filter(tab => !tab.identityConflict &&
+      tab.diagnostics?.channelId === expectedChannelId && !tab.cancelled);
+    const read = verified.find(tab => (tab.ok === true || tab.captureVerified === true) &&
+      ["empty", "rows", "accessibility"].includes(tab.diagnostics?.readMethod));
+    const evidence = read || verified[0] || related[0];
+    const observedChannelId = evidence?.diagnostics?.channelId || "";
+    const total = key => verified.reduce((n, tab) => n + Number(tab[key] || 0), 0);
+    // A later empty bell cannot clear older deliveries. This scan's failures
+    // may already be in the queue, so don't count them twice.
+    const outstanding = pending.filter(item => item.event.channelId === expectedChannelId &&
+      (scope.testType === "all" || item.scope.testType === "all" || item.scope.testType === scope.testType));
+    const deferred = Math.max(total("deferred"), outstanding.length);
+    const failure = verified.find(tab => tab.ok === false && !tab.deferred && tab.candidates);
+    const unaccounted = verified.some(tab => tab.candidates > 0 &&
+      tab.candidates !== (tab.accepted || 0) + (tab.duplicate || 0) + (tab.ignored || 0) + (tab.deferred || 0));
+    const committed = Boolean(read && !deferred && !failure && !unaccounted && !verified.some(tab => tab.diagnostics?.truncated));
+    const status = committed ? "checked" : !expectedChannelId ? "error" : !related.length ? "missing" :
+      !verified.length || failure || (!read && evidence?.ok === false) ? "error" : "partial";
+    const error = committed ? "" : !expectedChannelId ? "Missing or ambiguous configured channel ID." :
+      failure?.error || evidence?.error || (!related.length ? "No matching Studio tab." :
+        deferred ? "Delivery pending." : read ? "Incomplete notification capture." : "Notification list not verified.");
+    return {
+      scanId, jobId, channel, channelId: observedChannelId, observedChannelId, expectedChannelId, scope,
+      checkedAt: evidence?.diagnostics?.checkedAt || new Date().toISOString(),
+      readMethod: read?.diagnostics.readMethod || "unread", readVerified: Boolean(read), committed, status,
+      tabs: related.length, successfulTabs: read ? 1 : 0, candidates: total("candidates"), received: total("received"),
+      accepted: total("accepted"), duplicate: total("duplicate"), deferred, ignored: total("ignored"), error
+    };
+  });
 }

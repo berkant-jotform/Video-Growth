@@ -66,7 +66,26 @@ test("the real completion route passes canonical actions and exact reasons to st
     }
   }
   const before = route.testCalls.length;
+  for (const flags of [{ replacePrevious: "false" }, { retestConfirmed: "true" }, { expectedActionId: 3 }]) {
+    const invalid = await route.POST(new Request("http://localhost", {
+      method: "POST", body: JSON.stringify({ testRunId: "test-run", action: "A", ...flags })
+    }));
+    assert.equal(invalid.status, 400);
+  }
   const response = await route.POST(new Request("http://localhost", {method:"POST",body:JSON.stringify({testRunId:"test-run",action:"MADE_UP_REASON"})}));
   assert.equal(response.status,400);
   assert.equal(route.testCalls.length,before);
+  for (const testRunId of ["test-run", "finish_event:test-event"]) {
+    const correction = { testRunId, action: "B", operationId: "request-1", expectedActionId: "old",
+      replacePrevious: true, retestConfirmed: false };
+    const result = await route.POST(new Request("http://localhost", {
+      method: "POST", body: JSON.stringify(correction)
+    }));
+    assert.equal(result.status, 200);
+    const stored = route.testCalls.at(-1);
+    assert.equal(stored.expectedActionId, "old");
+    assert.equal(stored.operationId, "request-1");
+    assert.equal(stored.replacePrevious, true);
+    assert.equal(stored.retestConfirmed, false);
+  }
 });

@@ -15,13 +15,30 @@ const STATUS_OPTIONS = [
 
 const TEST_TYPE_OPTIONS = [
   ["title", "Title"],
-  ["thumbnail", "Thumbnail"]
+  ["thumbnail", "Thumbnail"],
+  ["unknown", "Not specified by Studio"]
 ];
 
 const DEFAULT_CHANNELS = ["Jotform", "AI Agents Podcast", "AI Agents", "Apps", "Sign"];
 
+const SCHEDULE_STATES = {
+  not_configured: "Cron secret missing",
+  missed: "Scheduled run missed",
+  interrupted: "Run interrupted; delivery unverified",
+  running: "Scheduled run in progress",
+  scan_failed: "Scan failed or incomplete; digest skipped",
+  delivery_failed: "Delivery unverified",
+  failed: "Delivery failed",
+  partial: "Some deliveries failed",
+  sent: "Accepted by providers",
+  no_matches: "No matching tests",
+  no_destinations: "No enabled destinations",
+  delivery_unknown: "Scan recorded; delivery unverified"
+};
+
 export default function NotificationsPage({ session }) {
   const [config, setConfig] = useState(null);
+  const [schedule, setSchedule] = useState(null);
   const [form, setForm] = useState({});
   const [profiles, setProfiles] = useState([]);
   const [savedForm, setSavedForm] = useState({});
@@ -34,6 +51,24 @@ export default function NotificationsPage({ session }) {
 
   useEffect(() => {
     load();
+    const controller = new AbortController();
+    async function refreshSchedule() {
+      try {
+        const response = await fetch("/api/notifications/status", {
+          cache: "no-store", signal: controller.signal
+        });
+        const payload = await response.json();
+        if (!controller.signal.aborted) setSchedule(payload.ok ? payload.schedule : false);
+      } catch {
+        if (!controller.signal.aborted) setSchedule(false);
+      }
+    }
+    refreshSchedule();
+    const timer = setInterval(refreshSchedule, 120000);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
   }, []);
 
   async function load() {
@@ -69,7 +104,8 @@ export default function NotificationsPage({ session }) {
         fetch("/api/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(form)
+          body: JSON.stringify(Object.fromEntries(Object.entries(form).filter(([key, value]) =>
+            key.startsWith("SMTP_") && value !== savedForm[key])))
         }),
         fetch("/api/notification-profiles", {
           method: "POST",
@@ -102,9 +138,8 @@ export default function NotificationsPage({ session }) {
       const response = await fetch("/api/notifications/digest", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not send digest.");
-      const slackCount = payload.slack?.profileCount ?? payload.slack?.results?.length ?? 0;
-      const emailCount = payload.smtp?.profileCount ?? payload.smtp?.results?.length ?? 0;
-      setMessage(`Digest processed. Slack profiles: ${slackCount}. Email profiles: ${emailCount}.`);
+      setMessage(payload.status === "no_matches" ? "No tests matched. Nothing sent." :
+        `Accepted by Slack: ${payload.slack.sent}. Accepted by email server: ${payload.smtp.sent}. Skipped: ${payload.skipped}.`);
     } catch (sendError) {
       setError(sendError.message || "Could not send digest.");
     } finally {
@@ -188,7 +223,8 @@ export default function NotificationsPage({ session }) {
     [form, profiles, savedForm, savedProfiles]
   );
   const activeProfiles = profiles.filter((profile) => profile.enabled !== false).length;
-  const emailReady = Boolean(form.SMTP_HOST && form.SMTP_USERNAME && form.SMTP_PASSWORD && form.SMTP_FROM);
+  const emailReady = Boolean(form.SMTP_HOST && form.SMTP_USERNAME && form.SMTP_PASSWORD &&
+    form.SMTP_PASSWORD !== "__DELETE_SECRET__");
 
   useEffect(() => {
     const warn = (event) => {
@@ -216,7 +252,8 @@ export default function NotificationsPage({ session }) {
               <Plus size={17} />
               Add Profile
             </button>
-            <button className="primary-button" type="button" onClick={sendDigest} disabled={sending === "digest"}>
+            <button className="primary-button" type="button" onClick={sendDigest}
+              disabled={Boolean(sending) || loading || saving || hasChanges || !config}>
               <Send size={17} />
               {sending === "digest" ? "Sending..." : "Send Digest Now"}
             </button>
@@ -224,7 +261,22 @@ export default function NotificationsPage({ session }) {
           <div className="notification-summary-strip">
             <span><Users size={17} /><strong>{activeProfiles}</strong> active profiles</span>
             <span><Mail size={17} /><strong>{emailReady ? "Ready" : "Setup needed"}</strong> email sender</span>
-            <span><Bell size={17} /><strong>{form.DAILY_DIGEST_TIME_LOCAL || "09:00"}</strong> daily digest</span>
+            <span><Bell size={17} /><strong>{schedule ? schedule.local : "06:00-06:59"}</strong>
+              {schedule ? schedule.timeZone : "UTC"} daily scan</span>
+          </div>
+          <div aria-live="polite">
+            <strong>{schedule ? SCHEDULE_STATES[schedule.state] :
+              schedule === false ? "Schedule status unavailable" : "Checking schedule..."}</strong>
+            {schedule && (
+              <p className="muted">
+                Fixed Hobby window: {schedule.utc}. The digest follows the scan.
+                {schedule.missed && ` No scheduled run recorded for ${schedule.expected}.`}
+                {schedule.lastStartedAt && ` Last start: ${new Date(schedule.lastStartedAt).toLocaleString("en-GB",
+                  { timeZone: schedule.timeZone })} (${schedule.timeZone}).`}
+                {schedule.delivery && ` Accepted: ${schedule.delivery.sent}. Failed: ${schedule.delivery.failed}. Skipped: ${schedule.delivery.skipped}.`}
+                {schedule.legacyPreference && ` The previous ${schedule.legacyPreference} preference does not change the deployed schedule.`}
+              </p>
+            )}
           </div>
         </section>
 
@@ -240,6 +292,7 @@ export default function NotificationsPage({ session }) {
                 profile={profile}
                 channels={channels}
                 sending={sending}
+                previewDisabled={hasChanges || saving || Boolean(sending)}
                 onChange={(patch) => updateProfile(profile.profileId, patch)}
                 onRuleChange={(key, value) => updateRules(profile.profileId, key, value)}
                 onRemove={() => removeProfile(profile.profileId)}
@@ -249,7 +302,9 @@ export default function NotificationsPage({ session }) {
           ) : (
             <section className="settings-panel notification-empty full-width">
               <h2>No notification profiles yet</h2>
-              <p className="muted">Add one profile per teammate or workflow. Nothing profile-specific will send until a profile exists.</p>
+              <p className="muted">{config?.configured?.slack || config?.configured?.digestEmail
+                ? "With no profiles, shared legacy destinations receive matching digests."
+                : "No destinations configured."}</p>
               <button className="primary-button" type="button" onClick={addProfile}>
                 <Plus size={17} />
                 Add First Profile
@@ -266,7 +321,6 @@ export default function NotificationsPage({ session }) {
             <div className="notification-shared-settings-body">
               <p className="muted">Configure this once for the whole team. Individual recipients remain inside each profile.</p>
               <div className="profile-fields">
-                <SettingField label="Daily digest time" name="DAILY_DIGEST_TIME_LOCAL" value={form.DAILY_DIGEST_TIME_LOCAL || "09:00"} onChange={(value) => setForm((current) => ({ ...current, DAILY_DIGEST_TIME_LOCAL: value }))} />
                 <SettingField label="SMTP host" name="SMTP_HOST" value={form.SMTP_HOST || ""} source={config?.sources?.SMTP_HOST} onChange={(value) => setForm((current) => ({ ...current, SMTP_HOST: value }))} />
                 <SettingField label="SMTP port" name="SMTP_PORT" value={form.SMTP_PORT || "587"} source={config?.sources?.SMTP_PORT} onChange={(value) => setForm((current) => ({ ...current, SMTP_PORT: value }))} />
                 <SettingField label="SMTP username" name="SMTP_USERNAME" value={form.SMTP_USERNAME || ""} source={config?.sources?.SMTP_USERNAME} onChange={(value) => setForm((current) => ({ ...current, SMTP_USERNAME: value }))} />
@@ -291,7 +345,7 @@ export default function NotificationsPage({ session }) {
   );
 }
 
-function ProfileCard({ profile, channels, sending, onChange, onRuleChange, onRemove, onPreview }) {
+function ProfileCard({ profile, channels, sending, previewDisabled, onChange, onRuleChange, onRemove, onPreview }) {
   return (
     <section className={`settings-panel notification-profile-card ${profile.enabled ? "" : "disabled"}`}>
       <div className="profile-card-header">
@@ -312,11 +366,11 @@ function ProfileCard({ profile, channels, sending, onChange, onRuleChange, onRem
       </div>
 
       <RulePicker title="Channels" hint="Empty means every channel." options={channels.map((channel) => [channel, channel])} value={profile.rules?.channels || []} onChange={(value) => onRuleChange("channels", value)} />
-      <RulePicker title="Test type" hint="Empty means title and thumbnail." options={TEST_TYPE_OPTIONS} value={profile.rules?.testTypes || []} onChange={(value) => onRuleChange("testTypes", value)} />
+      <RulePicker title="Test type" hint="Empty includes all test types." options={TEST_TYPE_OPTIONS} value={profile.rules?.testTypes || []} onChange={(value) => onRuleChange("testTypes", value)} />
       <RulePicker title="Statuses" hint="Choose what should notify this profile." options={STATUS_OPTIONS} value={profile.rules?.statuses || []} onChange={(value) => onRuleChange("statuses", value)} />
 
       <div className="profile-actions">
-        <button className="secondary-button" type="button" onClick={onPreview} disabled={sending === `browser-${profile.profileId}`}>
+        <button className="secondary-button" type="button" onClick={onPreview} disabled={previewDisabled}>
           <Bell size={16} />
           {sending === `browser-${profile.profileId}` ? "Testing..." : "Preview Browser Count"}
         </button>

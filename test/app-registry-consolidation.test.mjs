@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { planAppManagedConsolidation } from "../lib/app-registry-consolidation.mjs";
 
-test("consolidates repeated app records for the same video and test type", () => {
+test("only consolidates registry records with the same event evidence", () => {
   const plans = planAppManagedConsolidation([
     appRun({ testRunId: "old", videoId: "video-1", matchedEventCount: 1 }),
     appRun({ testRunId: "chosen", videoId: "video-1", activeActionCount: 1 }),
@@ -11,7 +11,7 @@ test("consolidates repeated app records for the same video and test type", () =>
   assert.deepEqual(plans, [{
     canonicalId: "chosen",
     duplicateIds: ["old"],
-    key: "video|video-1|title"
+    key: JSON.stringify(["event", "Jotform", "video-1", "title"])
   }]);
 });
 
@@ -32,9 +32,24 @@ test("ignores archived and non-app records", () => {
   assert.deepEqual(plans, []);
 });
 
+test("does not consolidate retests, missing evidence or competing reviewer decisions", () => {
+  for (const [first, second] of [
+    [{ eventId: "one" }, { eventId: "two" }],
+    [{ eventId: "" }, { eventId: "" }],
+    [{ activeActionCount: 1 }, { activeActionCount: 1 }],
+    [{ youtubeChannelId: "UC-one" }, { youtubeChannelId: "UC-two" }]
+  ]) {
+    assert.deepEqual(planAppManagedConsolidation([
+      appRun({ testRunId: "one", videoId: "same", ...first }),
+      appRun({ testRunId: "two", videoId: "same", ...second })
+    ]), []);
+  }
+});
+
 function appRun(overrides = {}) {
   return {
     testRunId: "run",
+    eventId: "event",
     videoId: "",
     sourceKind: "app_registry",
     status: "needs_review",

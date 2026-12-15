@@ -1,3 +1,4 @@
+import { sanitizeReceipts } from "@/lib/channel-receipts.mjs";
 import { requireConnector } from "@/lib/connector-auth.js";
 import { json, errorJson } from "@/lib/http.js";
 import { extractAccessibleFinishEventsFromScan, parseConnectorChannels } from "@/lib/finish-events.mjs";
@@ -19,7 +20,7 @@ export async function POST(request) {
       });
     }
     const lastStudioScan = sanitizeLastStudioScan(body.lastStudioScan);
-    const status = await recordConnectorHeartbeat({
+    const { status, firstObservation } = await recordConnectorHeartbeat({
       connectorId,
       actorName: body.actorName || body.reviewerInitials || "",
       channels: parseConnectorChannels(body.channels || []),
@@ -43,12 +44,16 @@ export async function POST(request) {
         userAgent: body.userAgent || "",
         observedAt: body.observedAt || new Date().toISOString(),
         lastStudioScan,
+        channelReceipts: Object.fromEntries((lastStudioScan?.receipts || []).map(r => [r.expectedChannelId || r.channel, r])),
         diagnosticLog: sanitizeExtensionDiagnosticLog(body.diagnosticLog)
       }
     });
     const diagnosis = lastStudioScan?.diagnosis || null;
     const totals = lastStudioScan?.totals || {};
-    const recoveredEvents = extractAccessibleFinishEventsFromScan(lastStudioScan || {});
+    // v2 sends durable, individually acknowledged events. Do not replay debug text.
+    const recoveredEvents = firstObservation && !lastStudioScan?.scanId && !lastStudioScan?.jobId &&
+      !body.lastStudioScan?.receipts && !["failed", "cancelled"].includes(lastStudioScan?.status)
+      ? extractAccessibleFinishEventsFromScan(lastStudioScan || {}) : [];
     let recoveredSignals = [];
     if (recoveredEvents.length) {
       try {
@@ -69,10 +74,10 @@ export async function POST(request) {
           message: "Background notification labels could not be promoted",
           actorName: body.actorName || body.reviewerInitials || "",
           context: { connectorId, events: recoveredEvents.length, error: recoveryError.message }
-        });
+        }).catch(() => {});
       }
     }
-    if (diagnosis?.severity && diagnosis.severity !== "ok") {
+    if (firstObservation && diagnosis?.severity && diagnosis.severity !== "ok") {
       await recordDiagnosticLog({
         category: "extension_scan",
         severity: diagnosis.severity === "warn" ? "warning" : diagnosis.severity,
@@ -88,7 +93,7 @@ export async function POST(request) {
           diagnosis,
           diagnosticLog: Array.isArray(body.diagnosticLog) ? body.diagnosticLog.slice(-10) : []
         }
-      });
+      }).catch(() => {});
     }
     return json({
       ok: true,
@@ -101,12 +106,12 @@ export async function POST(request) {
       }
     });
   } catch (error) {
-    await recordDiagnosticLog({
+    if (error.status !== 401) await recordDiagnosticLog({
       category: "extension_heartbeat",
       severity: "error",
       message: "Connector heartbeat failed",
       context: { error: error.message }
-    });
+    }).catch(() => {});
     return errorJson(error);
   }
 }
@@ -209,13 +214,23 @@ function sanitizeLastStudioScan(value) {
     candidates: Number(totals.candidates || 0)
   };
   return {
-    checkedAt: value.checkedAt || new Date().toISOString(),
+    checkedAt: value.checkedAt || "",
+    scanId: String(value.scanId || "").slice(0, 160),
+    jobId: String(value.jobId || "").slice(0, 160),
+    status: String(value.status || "").slice(0, 32),
+    receipts: value.scanId ? sanitizeReceipts(value, Date.now()) : [],
+    cancelled: Boolean(value.cancelled),
+    ok: value.ok !== false,
     totals: sanitizedTotals,
     tabs: Array.isArray(value.tabs)
       ? value.tabs.slice(0, 8).map((tab) => ({
           tabTitle: String(tab.tabTitle || "").slice(0, 160),
           tabUrl: String(tab.tabUrl || "").slice(0, 300),
-          ok: tab.ok !== false,
+          ok: tab.ok === true,
+          cancelled: Boolean(tab.cancelled),
+          identityConflict: Boolean(tab.identityConflict),
+          identityRejected: Number(tab.identityRejected || 0),
+          expectedChannelId: String(tab.expectedChannelId || "").slice(0, 40),
           error: String(tab.error || "").slice(0, 240),
           received: Number(tab.received || 0),
           matched: Number(tab.matched || 0),
@@ -243,7 +258,9 @@ function sanitizeLastStudioScan(value) {
             : []
         }))
       : [],
-    diagnosis: normalizeScanDiagnosis(value.diagnosis, sanitizedTotals)
+    diagnosis: value.cancelled || ["cancelled", "partial", "failed"].includes(value.status)
+      ? sanitizeScanDiagnosis(value.diagnosis)
+      : normalizeScanDiagnosis(value.diagnosis, sanitizedTotals)
   };
 }
 

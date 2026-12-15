@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   Clipboard,
+  Ellipsis,
   ExternalLink,
   Filter,
   Image,
@@ -18,6 +19,14 @@ import {
   Type,
   X
 } from "lucide-react";
+import { DetectorDialog } from "@/components/DetectorDialog.jsx";
+import { useQueueSync } from "@/components/useQueueSync.js";
+import { Activity, CircleHelp, LayoutGrid, Rows3, Settings2 } from "lucide-react";
+import CheckActivity from "./CheckActivity.jsx";
+import { scanAdvice, staleScan } from "@/lib/check-activity.mjs";
+import { studioDestination } from "@/lib/studio-url.mjs";
+import { StudioPulse, ReviewMetrics } from "@/components/StudioPulse.jsx";
+import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
 import AppShell from "@/components/AppShell.jsx";
 import { CHANNEL_PRIORITY, canonicalChannelName, compareChannels } from "@/lib/channels.mjs";
 import {
@@ -25,8 +34,11 @@ import {
   hasFreshConnectorData,
   isStudioFinishSignalSource
 } from "@/lib/finish-signal-source.mjs";
-import { explicitOutcomeAction, isActionableQueueStatus } from "@/lib/queue-status.mjs";
-import { runFinishCheckWorkflow } from "@/lib/finish-check-workflow.mjs";
+import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
+import {
+  isDetectorActionable as isActionableQueueStatus, matchesDetectorScope,
+  createQueueReader, followStudioJob, notificationDelta, runFinishCheckWorkflow, studioReceipt
+} from "@/lib/finish-check-workflow.mjs";
 import { selectConnectorTarget } from "@/lib/connector-routing.mjs";
 import { matchesDetectorSearch } from "@/lib/detector-filters.mjs";
 import { pruneChannelFilters } from "@/lib/scan-scope.mjs";
@@ -83,13 +95,28 @@ const EXTENSION_RECONNECT_STORAGE_KEY = "youtube-ab-extension-reconnect-attempte
 const SCAN_CHANNELS_STORAGE_KEY = "youtube-ab-scan-channels";
 const SCAN_TYPE_STORAGE_KEY = "youtube-ab-scan-type";
 const ACTIVE_SCAN_STORAGE_KEY = "youtube-ab-active-scan-id";
+const ACTIVE_JOB_STORAGE_KEY = "youtube-ab-active-studio-job";
 
 export default function DetectorPage({ session }) {
   const [runs, setRuns] = useState([]);
   const [unmatchedEvents, setUnmatchedEvents] = useState([]);
   const [connectorStatus, setConnectorStatus] = useState([]);
   const [connectorConfig, setConnectorConfig] = useState({ configured: false, channels: [], watcherTabs: [] });
-  const [summary, setSummary] = useState(null);
+  const [logos, setLogos] = useState({});
+  const [scanTools, setScanTools] = useState(false);
+  const [activity, setActivity] = useState(false);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const update = () => { if (!document.hidden) setClock(Date.now()); };
+    const timer = setInterval(update, 60000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const [lastRead, setLastRead] = useState(null);
   const [recentResolved, setRecentResolved] = useState({ days: 30, total: 0, channels: {} });
   const [lastScan, setLastScan] = useState(null);
   const [lastSuccessfulScan, setLastSuccessfulScan] = useState(null);
@@ -100,6 +127,12 @@ export default function DetectorPage({ session }) {
   const cancelRequestedRef = useRef(false);
   const activeScanIdRef = useRef("");
   const activeConnectorJobIdRef = useRef("");
+  const lifetime = useRef(null);
+  const queueReader = useRef(null);
+  const displayedRuns = useRef(null);
+  const scanPosting = useRef(false);
+  const checkRunning = useRef(false);
+  const quickActionPending = useRef(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [scanInfo, setScanInfo] = useState("");
@@ -124,7 +157,31 @@ export default function DetectorPage({ session }) {
   const [collapsedChannels, setCollapsedChannels] = useState(() => new Set());
   const [extensionRequest, setExtensionRequest] = useState({ status: "idle", message: "" });
   const [checkOperation, setCheckOperation] = useState(null);
-  const [undoAction, setUndoAction] = useState(null);
+  const [undoAction, updateUndoAction] = useState(null);
+  const scanBusy = scanning || checkOperation?.running;
+  const sync = useQueueSync({
+    blocked: loading || scanBusy || quickSaving || selected || modalRun || missedTextModalOpen || undoAction,
+    refresh
+  });
+
+  useEffect(() => {
+    function dismiss(event) {
+      if (event.type === "keydown" && event.key !== "Escape") return;
+      if (!event.target.closest?.(".advanced-filter") || event.type === "keydown") setAdvancedOpen(false);
+      const more = document.querySelector(".command-more-channels[open]");
+      if (more && (!more.contains(event.target) || event.type === "keydown")) more.open = false;
+    }
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
+  }, []);
+  function setUndoAction(value) {
+    if (value && typeof value !== "function" && (!value.undoToken || value.duplicate)) return;
+    updateUndoAction(value);
+  }
   const [extensionBridge, setExtensionBridge] = useState({
     status: "checking",
     version: "",
@@ -132,12 +189,24 @@ export default function DetectorPage({ session }) {
   });
 
   useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    queueReader.current = createQueueReader();
+    let jobId = "";
     try {
       activeScanIdRef.current = window.sessionStorage.getItem(ACTIVE_SCAN_STORAGE_KEY) || "";
+      jobId = window.sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY) || "";
     } catch {
       activeScanIdRef.current = "";
     }
+    if (activeScanIdRef.current) setScanning(true);
     refresh();
+    if (jobId) checkStudioOnly(jobId);
+    return () => {
+      controller.abort();
+      queueReader.current.cancel();
+      checkRunning.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -234,20 +303,23 @@ export default function DetectorPage({ session }) {
     } catch {
       setScanChannels([]);
       setScanType("all");
+    } finally {
+      setPreferencesLoaded(true);
     }
   }, []);
 
   useEffect(() => {
     try {
+      if (!preferencesLoaded) return;
       window.localStorage.setItem(SCAN_CHANNELS_STORAGE_KEY, JSON.stringify(scanChannels));
       window.localStorage.setItem(SCAN_TYPE_STORAGE_KEY, scanType);
     } catch {
       // Scan scope is a personal convenience only.
     }
-  }, [scanChannels, scanType]);
+  }, [scanChannels, scanType, preferencesLoaded]);
 
   useEffect(() => {
-    if (!undoAction) return undefined;
+    if (!undoAction || undoAction.busy) return undefined;
     const timer = window.setTimeout(() => setUndoAction(null), 8000);
     return () => window.clearTimeout(timer);
   }, [undoAction]);
@@ -273,69 +345,117 @@ export default function DetectorPage({ session }) {
 
   useEffect(() => {
     if (!scanning) return undefined;
-    const interval = window.setInterval(() => {
-      pollScanStatus();
-    }, 1200);
-    return () => window.clearInterval(interval);
+    const scanId = activeScanIdRef.current;
+    const controller = new AbortController();
+    let timer;
+    let misses = 0;
+    async function poll() {
+      if (controller.signal.aborted || activeScanIdRef.current !== scanId) return;
+      const result = await pollScanStatus(scanId, controller.signal);
+      if (controller.signal.aborted || activeScanIdRef.current !== scanId) return;
+      misses = result ? 0 : misses + 1;
+      if (!scanPosting.current && ((result && result.status !== "running") || staleScan(result) || misses >= 5)) {
+        clearActiveScanId();
+        setScanning(false);
+        if (!checkRunning.current) setStoppingScan(false);
+        if (!result) setError("Scan status could not be verified. Reload to check the queue.");
+        else {
+          const read = await refresh({ notify: result.status === "ok" });
+          if (!checkRunning.current) setCheckOperation(null);
+          if (read.ok && result.status === "failed") setError("The server scan failed.");
+          if (staleScan(result)) setError("The scan stopped reporting. Check activity before restarting.");
+          if (result.status === "cancelled") setNotice("Scan stopped.");
+        }
+        return;
+      }
+      timer = window.setTimeout(poll, misses ? 4000 : 1500);
+    }
+    timer = window.setTimeout(poll, 1000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [scanning]);
 
-  async function refresh() {
-    setLoading(true);
-    setError("");
+  async function notifyChanges(before, after) {
+    if (!before || window.Notification?.permission !== "granted") return;
     try {
+      const response = await fetch("/api/notification-profiles", { cache: "no-store", signal: lifetime.current.signal });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!data.ok || lifetime.current.signal.aborted) return;
+      const changes = notificationDelta(before, after, data.profiles || [], session?.actorName);
+      const count = changes.filter((run) => displayedRuns.current?.some((item) =>
+        (item.testId || item.testRunId) === (run.testId || run.testRunId) && item.queueStatus === run.queueStatus
+      )).length;
+      if (count) notifyBrowser("YouTube A/B Tests", count + (count === 1 ? " new item needs review." : " new items need review."));
+    } catch {
+      // Browser settings and profile lookups must not change a committed scan's outcome.
+    }
+  }
+
+  async function refresh({ notify = false, background = false } = {}) {
+    if (lifetime.current?.signal.aborted) return { ok: false, cancelled: true };
+    if (!background) {
+      setLoading(true);
+      setError("");
+    }
+    const result = await queueReader.current.read(async (signal) => {
+      const options = { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) };
       const [queueResponse, statusResponse] = await Promise.all([
-        fetch("/api/queue"),
-        fetch("/api/status")
+        fetch("/api/queue", options),
+        fetch("/api/status", options)
       ]);
-      const queuePayload = await queueResponse.json();
-      const statusPayload = await statusResponse.json();
-      if (!queueResponse.ok || !queuePayload.ok) throw new Error(queuePayload.error || "Queue failed.");
-      setRuns(queuePayload.runs || []);
-      setUnmatchedEvents(queuePayload.unmatchedEvents || []);
-      setConnectorStatus(queuePayload.connectorStatus || []);
-      setConnectorConfig(statusPayload.connector || { configured: false, channels: [], watcherTabs: [] });
-      setSummary(queuePayload.summary || null);
-      setRecentResolved(queuePayload.recentResolved || { days: 30, total: 0, channels: {} });
-      setLastScan(statusPayload.lastScan || null);
-      setLastSuccessfulScan(statusPayload.lastSuccessfulScan || null);
-      setScanProgress(statusPayload.lastScan?.progress || null);
-      syncServerScanState(statusPayload.lastScan || null);
-    } catch (err) {
-      setError(err.message);
-    } finally {
+      const queue = await queueResponse.json();
+      const status = await statusResponse.json();
+      if (!queueResponse.ok || !queue.ok || !Array.isArray(queue.runs)) throw new Error(queue.error || "Queue failed.");
+      if (!statusResponse.ok || !status.ok || status.authenticated === false || status.databaseError) {
+        throw new Error(status.error || "Could not verify dashboard status.");
+      }
+      return { ...queue, status };
+    }, (queue) => {
+      const before = displayedRuns.current;
+      displayedRuns.current = queue.runs;
+      setRuns(queue.runs);
+      setUnmatchedEvents(queue.unmatchedEvents || []);
+      setConnectorStatus(queue.connectorStatus || []);
+      setConnectorConfig(queue.status.connector || { configured: false, channels: [], watcherTabs: [] });
+      setLogos(queue.channelLogos || {});
+      setLastRead(new Date());
+      sync.published(queue.stamp);
+      setRecentResolved(queue.recentResolved || { days: 30, total: 0, channels: {} });
+      setLastSuccessfulScan(queue.status.lastSuccessfulScan || null);
+      if (!activeScanIdRef.current || (queue.status.lastScan?.scanId === activeScanIdRef.current &&
+          queue.status.lastScan.status !== "running")) {
+        setLastScan(queue.status.lastScan || null);
+        setScanProgress(queue.status.lastScan?.progress || null);
+      }
+      if (notify) void notifyChanges(before, queue.runs);
+    });
+    if (!result.cancelled) {
+      if (!result.ok && !background) setError(result.error + " Displayed results may be stale.");
       setLoading(false);
     }
+    return result;
   }
 
-  async function pollScanStatus() {
+  async function pollScanStatus(scanId, signal) {
     try {
-      const response = await fetch("/api/status");
+      const response = await fetch("/api/scan/progress?scanId=" + encodeURIComponent(scanId), {
+        cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(10000)])
+      });
       const payload = await response.json();
-      if (!response.ok || !payload.ok) return;
-      setLastScan(payload.lastScan || null);
-      setLastSuccessfulScan(payload.lastSuccessfulScan || null);
-      setScanProgress(payload.lastScan?.progress || null);
-      syncServerScanState(payload.lastScan || null);
-      setConnectorStatus(payload.connectorStatus || []);
-      setConnectorConfig(payload.connector || { configured: false, channels: [], watcherTabs: [] });
+      const scan = payload.scan;
+      if (!response.ok || !payload.ok || !scan?.status || scan.scanId !== scanId ||
+          signal.aborted || activeScanIdRef.current !== scanId) return null;
+      if (scan.status === "running" && cancelRequestedRef.current && scan.progress?.stage !== "cancel_requested") return scan;
+      setLastScan((previous) => previous?.scanId === scanId ? { ...previous, ...scan } : scan);
+      setScanProgress(scan.progress || null);
+      if (scan.progress?.stage === "cancel_requested") setStoppingScan(true);
+      return scan;
     } catch {
-      // Progress polling is best-effort; the main scan request still reports failures.
+      return null;
     }
-  }
-
-  function syncServerScanState(scan) {
-    const localScanId = activeScanIdRef.current;
-    // A running scan is shared team state, but only the browser that started it
-    // should receive its Stop control. This ID survives a page reload in the tab.
-    if (!localScanId || scan?.scanId !== localScanId) return;
-    if (scan?.status === "running") {
-      setScanning(true);
-      setStoppingScan(scan.progress?.stage === "cancel_requested");
-      return;
-    }
-    clearActiveScanId();
-    setScanning(false);
-    setStoppingScan(false);
   }
 
   function rememberActiveScanId(scanId) {
@@ -361,52 +481,52 @@ export default function DetectorPage({ session }) {
     }
   }
 
-  async function scanNow() {
-    return runScanRequest({
-      channels: scanChannels,
-      testType: scanType,
-      refreshThumbnails: false,
-      label: "selected scope"
-    });
-  }
-
-  async function checkForFinishedTests() {
-    if (scanning || checkOperation?.running) return;
+  async function checkForFinishedTests(channels = scanChannels, testType = scanType) {
+    if (activeScanIdRef.current || checkRunning.current) return;
+    if (activeConnectorJobIdRef.current) return checkStudioOnly(activeConnectorJobIdRef.current);
+    checkRunning.current = true;
     cancelRequestedRef.current = false;
     setStoppingScan(false);
     setError("");
-    await runFinishCheckWorkflow({
-      checkSignals: () => sendExtensionCommand("check-studio-now", { quiet: true }),
-      refreshQueue: scanNow,
-      onStage: setCheckOperation,
-      shouldStop: () => cancelRequestedRef.current
-    });
-    setStoppingScan(false);
+    try {
+      const outcome = await runFinishCheckWorkflow({
+        checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, onProgress, channels, testType }),
+        refreshQueue: (onDashboardRead) => runScanRequest({
+          onDashboardRead, channels, testType, refreshThumbnails:false, label:"selected scope"
+        }),
+        refreshDashboard: () => refresh({ notify: true }),
+        onStage: stage => setCheckOperation({ ...stage, channels, testType }),
+        shouldStop: () => cancelRequestedRef.current || lifetime.current.signal.aborted
+      });
+      notifyCheck(outcome.operation, outcome.refreshResult?.payload?.warnings?.length);
+    } finally {
+      checkRunning.current = false;
+      setStoppingScan(false);
+    }
   }
 
   async function fullRefresh() {
+    if (activeScanIdRef.current || checkRunning.current) return;
+    setCheckOperation(null);
     cancelRequestedRef.current = false;
     setStoppingScan(false);
-    return runScanRequest({
+    const result = await runScanRequest({
       channel: "all",
       testType: "all",
       refreshThumbnails,
       label: "full refresh"
     });
+    if (!result.detached) notifyCheck({refresh:result.ok?"ok":"error", stopped:result.cancelled}, result.payload?.warnings?.length);
+    return result;
   }
 
-  async function scanChannelNow(channel) {
-    cancelRequestedRef.current = false;
-    setStoppingScan(false);
-    return runScanRequest({
-      channel: channel && channel !== OTHER_CHANNELS_LABEL ? channel : "all",
-      testType: "all",
-      refreshThumbnails: false,
-      label: channel && channel !== OTHER_CHANNELS_LABEL ? channel : "all channels"
-    });
+  function scanChannelNow(channels) {
+    if (!channels.length || activeScanIdRef.current || checkRunning.current) return;
+    window.scrollTo({ top:0, behavior:window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    return checkForFinishedTests(channels, "all");
   }
 
-  async function runScanRequest({ channel = "all", channels = [], testType = "all", refreshThumbnails = false, label = "" } = {}) {
+  async function runScanRequest({ channel = "all", channels = [], testType = "all", refreshThumbnails = false, label = "", onDashboardRead } = {}) {
     if (cancelRequestedRef.current) {
       return { ok: false, cancelled: true, message: "Check stopped before the queue scan began." };
     }
@@ -425,6 +545,8 @@ export default function DetectorPage({ session }) {
     const optimisticStartedAt = new Date().toISOString();
     const requestedScanId = globalThis.crypto?.randomUUID?.() || `scan-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     rememberActiveScanId(requestedScanId);
+    scanPosting.current = true;
+    let detached = false;
     setScanning(true);
     setError("");
     setNotice("");
@@ -450,6 +572,7 @@ export default function DetectorPage({ session }) {
     try {
       const response = await fetch("/api/scan", {
         method: "POST",
+        signal: lifetime.current.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...scoped, scanId: requestedScanId })
       });
@@ -460,158 +583,205 @@ export default function DetectorPage({ session }) {
         await refresh();
         return { ok: false, cancelled: true, payload };
       }
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Scan failed.");
+      if (!response.ok || !payload.ok) {
+        setError(response.status === 409 ? payload.error || "Another scan is running." :
+          response.status === 401 ? "Sign in again to run a check." :
+          scanAdvice([payload.error])[0].fix);
+        setLastScan(payload.activeScan || previousLastScan);
+        return { ok: false, error: payload.error || "Scan failed." };
+      }
       if (payload.warnings?.length) {
-        setNotice(`Scan completed with ${payload.warnings.length} warning${payload.warnings.length === 1 ? "" : "s"}: ${payload.warnings.slice(0, 3).join(" ")}`);
+        setNotice(`Refresh completed with ${payload.warnings.length} warning${payload.warnings.length === 1 ? "" : "s"}. ${scanAdvice(payload.warnings)[0].fix}`);
       }
       if (payload.notices?.length) {
         setScanInfo(payload.notices.slice(0, 3).join(" "));
       }
-      notifyBrowser("YouTube A/B Tests", `${payload.summary.total} items need attention.`);
-      await refresh();
-      return { ok: true, payload };
+      onDashboardRead?.();
+      const read = await refresh({ notify: true });
+      return { ...read, committed: true, payload };
     } catch (err) {
-      setError(err.message);
-      setLastScan(previousLastScan);
-      await pollScanStatus();
-      return { ok: false, error: err.message || "Scan failed." };
+      // A lost HTTP response is not evidence that the server stopped this scan.
+      detached = true;
+      setError("Scan response lost. Checking server progress.");
+      return { ok: false, error: err.message, detached: true };
     } finally {
-      setScanning(false);
-      setStoppingScan(false);
-      clearActiveScanId();
+      scanPosting.current = false;
+      if (!detached && !lifetime.current.signal.aborted) {
+        setScanning(false);
+        if (!checkRunning.current) setStoppingScan(false);
+        clearActiveScanId();
+      }
+    }
+  }
+
+  async function cancelJob(jobId) {
+    const response = await fetch("/api/connector/jobs", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId }),
+      signal: AbortSignal.timeout(10000)
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok || payload.job?.jobId !== jobId ||
+        !["cancel_requested", "cancelled", "completed", "partial", "failed"].includes(payload.job.status)) {
+      throw new Error(payload.error || "Studio stop was not confirmed.");
+    }
+  }
+
+  async function cancelScan(scanId) {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (activeScanIdRef.current !== scanId) return;
+      const response = await fetch("/api/scan/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scanId }),
+        signal: AbortSignal.timeout(10000)
+      });
+      const payload = await response.json();
+      if (activeScanIdRef.current !== scanId) return;
+      if (response.ok && payload.ok && payload.scan?.scanId === scanId) {
+        if (!payload.alreadyFinished) setScanProgress(payload.scan.progress);
+        return;
+      }
+      if (response.status !== 404 || attempt === 7) throw new Error(payload.error || "Scan stop was not confirmed.");
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
     }
   }
 
   async function stopChecking() {
-    if ((!scanning && !checkOperation?.running) || stoppingScan) return;
+    if ((!scanning && !checkRunning.current) || stoppingScan) return;
     cancelRequestedRef.current = true;
     setStoppingScan(true);
     setError("");
     setCheckOperation((current) => current?.running
-      ? { ...current, message: "Stopping safely after the current step..." }
+      ? { ...current, message: "Stop requested. Waiting for confirmation..." }
       : current);
-    try {
-      if (activeConnectorJobIdRef.current) {
-        await fetch("/api/connector/jobs", {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jobId: activeConnectorJobIdRef.current })
-        }).catch(() => null);
-      }
-      const scanId = activeScanIdRef.current;
-      if (!scanId) {
-        setNotice("Stop requested. The check will end before the queue refresh begins.");
-        return;
-      }
-      let payload = null;
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const response = await fetch("/api/scan/cancel", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scanId })
-        });
-        payload = await response.json();
-        if (response.ok && payload.ok) break;
-        if (response.status !== 404 || attempt === 7) {
-          throw new Error(payload.error || "Could not stop the active scan.");
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 250));
-      }
-      setLastScan(payload.scan || lastScan);
-      setScanProgress(payload.scan?.progress || scanProgress || null);
-      setNotice(payload.alreadyFinished
-        ? "The scan had already finished. The queue is ready."
-        : "Stop requested. Finishing the current safe step; the existing queue remains available.");
-    } catch (err) {
-      cancelRequestedRef.current = false;
+    const jobId = activeConnectorJobIdRef.current;
+    const scanId = activeScanIdRef.current;
+    const results = await Promise.allSettled([jobId && cancelJob(jobId), scanId && cancelScan(scanId)]);
+    const failures = results.filter((result, index) => result.status === "rejected" &&
+      (index === 0 ? jobId === activeConnectorJobIdRef.current : scanId === activeScanIdRef.current));
+    if (failures.length) {
       setStoppingScan(false);
-      setError(err.message || "Could not stop the active scan.");
+      setError(failures.map((result) => result.reason.message).join(" ") + " Retry Stop or check progress.");
     }
   }
 
-  async function sendExtensionCommand(type, { quiet = false } = {}) {
-    if (!quiet) setExtensionRequest({ status: "running", message: extensionCommandLoadingText(type) });
+  async function checkStudioOnly(resumeId = "") {
+    if (checkRunning.current || (!resumeId && activeScanIdRef.current)) return;
+    resumeId ||= activeConnectorJobIdRef.current;
+    const signal = lifetime.current.signal;
+    checkRunning.current = true;
+    cancelRequestedRef.current = false;
     try {
-      const scopeChannels = type === "check-studio-now" ? scanChannels : [];
-      if (type === "check-studio-now" && scopeChannels.length === 1) {
-        setViewChannel(scopeChannels[0]);
-      }
-      const supportsDurableJobs = type === "check-studio-now" && connectorSupportsDurableJobs(extensionBridge, connectorStatus);
-      let connectorJob = null;
-      if (supportsDurableJobs) {
-        connectorJob = await createConnectorJob(scopeChannels, scanType);
-        activeConnectorJobIdRef.current = connectorJob.jobId;
-        if (!versionAtLeast(extensionBridge?.version, "1.0.0")) {
-          activeConnectorJobIdRef.current = "";
-          setExtensionRequest({
-            status: "warn",
-            message: "The browser check is queued safely and will run in the connected Chrome profile."
-          });
-          return { ok: false, queued: true, jobId: connectorJob.jobId, error: "Browser check queued; fresh Studio results are not available yet." };
-        }
-      }
-      const response = await requestExtension(supportsDurableJobs ? "run-scan-job" : type, {
-        timeoutMs: supportsDurableJobs ? 120000 : quiet ? 3500 : 12000,
-        payload: supportsDurableJobs
-          ? { jobId: connectorJob.jobId }
-          : { channels: scopeChannels, testType: scanType }
+      const outcome = await runFinishCheckWorkflow({
+        checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, resumeId, onProgress }),
+        refreshQueue: () => refresh({ notify: true }),
+        onStage: (stage) => { if (!signal.aborted) setCheckOperation(stage); },
+        shouldStop: () => signal.aborted || cancelRequestedRef.current
       });
-      if (!response?.ok) throw new Error(response?.error || "Extension did not complete the request.");
-      if (connectorJob && response.accepted === false) {
-        activeConnectorJobIdRef.current = "";
-        setExtensionRequest({ status: "warn", message: "The check is queued for the Chrome profile watching those channels." });
-        return { ok: false, queued: true, jobId: connectorJob.jobId, error: "Browser check queued; fresh Studio results are not available yet." };
+      if (!signal.aborted) notifyCheck(outcome.operation);
+    } finally {
+      if (!signal.aborted) {
+        checkRunning.current = false;
+        if (!activeScanIdRef.current) setStoppingScan(false);
       }
+    }
+  }
+
+  async function followConnector(jobId, onProgress, signal, resumeId) {
+    activeConnectorJobIdRef.current = jobId;
+    try {
+      window.sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, jobId);
+    } catch {}
+    // Stop may have arrived while the POST was still allocating the job.
+    if (cancelRequestedRef.current) {
+      try {
+        await cancelJob(jobId);
+      } catch (error) {
+        setStoppingScan(false);
+        setError(error.message + " Retry Stop.");
+      }
+    } else if (!resumeId && versionAtLeast(extensionBridge?.version, "1.0.0")) {
+      void requestExtension("run-scan-job", { timeoutMs: 5000, payload: { jobId } }).catch(() => {});
+    }
+    const result = await followStudioJob({
+      jobId, signal, onProgress,
+      wait: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+      read: async (id) => {
+        const response = await fetch("/api/connector/jobs?jobId=" + encodeURIComponent(id), {
+          cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(12000)])
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || !payload.ok) {
+          throw Object.assign(new Error(payload.error || "Could not read Studio job."), { status: response.status });
+        }
+        return payload.job;
+      }
+    });
+    if (!signal.aborted) {
+      activeConnectorJobIdRef.current = "";
+      try {
+        window.sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+      } catch {}
+    }
+    return result;
+  }
+
+  async function sendExtensionCommand(type, { quiet = false, resumeId = "", onProgress, channels = scanChannels, testType = scanType } = {}) {
+    const checking = type === "check-studio-now";
+    if (checking && !quiet) return checkStudioOnly();
+    const signal = lifetime.current.signal;
+    setExtensionRequest({ status: "running", message: extensionCommandLoadingText(type) });
+    try {
+      const scopeChannels = checking ? channels : [];
+      if (checking && (resumeId || connectorSupportsDurableJobs(extensionBridge, connectorStatus))) {
+        const jobId = resumeId || (await createConnectorJob(scopeChannels, testType))?.jobId;
+        if (!jobId) throw new Error("Studio did not return a job ID.");
+        if (signal.aborted) return { ok: false, cancelled: true };
+        const result = await followConnector(jobId, onProgress, signal, resumeId);
+        if (!signal.aborted) setExtensionRequest({ status: result.ok ? "ok" : "warn", message: result.message });
+        return result;
+      }
+      const response = await requestExtension(type, {
+        timeoutMs: 12000,
+        payload: { channels: scopeChannels, testType }
+      });
+      if (checking) {
+        const receipt = studioReceipt({ ...response, channels: scopeChannels, status: response.status || "completed" });
+        setExtensionRequest({ status: receipt.ok ? "ok" : "warn", message: receipt.message });
+        return receipt;
+      }
+      if (!response?.ok) throw new Error(response?.error || "Extension did not complete the request.");
       setExtensionBridge((current) => ({
         status: "ready",
         version: current.version || connectorConfig?.latestExtensionVersion || "",
         message: "Website controls are connected to the extension."
       }));
-      const message =
-        type === "check-studio-now"
-          ? extensionScanSummary(response)
-          : type === "open-notification-page"
-            ? response.reused
-              ? "YouTube home is already open for bell checks."
-              : "YouTube home opened for automatic bell checks."
-            : "Miss report sent with the latest scan diagnostics.";
+      const message = type === "open-notification-page"
+        ? response.reused ? "YouTube home is already open for bell checks." : "YouTube home opened for automatic bell checks."
+        : "Miss report sent with the latest scan diagnostics.";
       setExtensionRequest({ status: "ok", message });
-      window.setTimeout(() => refresh(), 800);
-      activeConnectorJobIdRef.current = "";
       return { ok: true, response, message };
     } catch (err) {
-      const queuedJobId = activeConnectorJobIdRef.current;
-      activeConnectorJobIdRef.current = "";
-      if (queuedJobId && isBridgeOfflineMessage(err.message)) {
-        setExtensionRequest({
-          status: "warn",
-          message: "The browser check is queued safely. A connected extension will claim it in the background when Chrome is available."
-        });
-        return { ok: false, queued: true, jobId: queuedJobId, error: "Browser check queued; fresh Studio results are not available yet." };
+      if (signal.aborted) return { ok: false, cancelled: true };
+      if (checking && activeConnectorJobIdRef.current) {
+        const missing = err.status === 404;
+        if (missing) {
+          activeConnectorJobIdRef.current = "";
+          try { window.sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY); } catch {}
+        }
+        const message = missing ? "Studio job not found. Run a new check." :
+          "Studio job status unavailable. It may still be running. Reload to reconnect.";
+        setExtensionRequest({ status: "warn", message });
+        return { ok: false, status: "unverified", message };
       }
-      if (isExtensionContextInvalidated(err.message)) {
-        recoverInvalidatedExtensionContext();
-        return { ok: false, error: err.message || "Extension was updated or reloaded." };
-      }
-      if (isBridgeOfflineMessage(err.message)) {
-        setExtensionBridge({
-          status: "missing",
-          version: "",
-          message: connectorStatus.some((item) => item.active)
-            ? "Background detection is active. Open the extension popup once to reconnect website controls."
-            : "Open the extension popup once to connect website controls."
-        });
-        setExtensionRequest({
-          status: "warn",
-          message: connectorStatus.some((item) => item.active)
-            ? "The extension is still scanning in the background; only this page button is disconnected."
-            : "Website controls could not reach the extension."
-        });
-      } else {
-        setExtensionRequest({
-          status: "warn",
-          message: err.message || "Extension request failed."
-        });
+      if (isExtensionContextInvalidated(err.message)) recoverInvalidatedExtensionContext();
+      else {
+        if (isBridgeOfflineMessage(err.message)) {
+          setExtensionBridge({ status: "missing", version: "", message: "Website controls could not reach the extension." });
+        }
+        setExtensionRequest({ status: "warn", message: err.message || "Extension request failed." });
       }
       return { ok: false, error: err.message || "Extension request failed." };
     }
@@ -621,6 +791,7 @@ export default function DetectorPage({ session }) {
     const targetConnectorId = selectConnectorTarget(connectorStatus, channels);
     const response = await fetch("/api/connector/jobs", {
       method: "POST",
+      signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ channels, testType, mode: "notifications", targetConnectorId })
     });
@@ -667,6 +838,7 @@ export default function DetectorPage({ session }) {
         body: JSON.stringify({
           targetType,
           targetId,
+          operationId: crypto.randomUUID(),
           action: "ignore",
           metadata: { queueStatus: run.queueStatus, videoId: run.videoId, unregistered: Boolean(run.unregistered) }
         })
@@ -691,6 +863,7 @@ export default function DetectorPage({ session }) {
         body: JSON.stringify({
           targetType: "finish_event",
           targetId: event.eventId,
+          operationId: crypto.randomUUID(),
           action: "ignore",
           metadata: { videoId: event.videoId, source: event.source }
         })
@@ -713,6 +886,7 @@ export default function DetectorPage({ session }) {
         body: JSON.stringify({
           targetType: "finish_event",
           targetId: event.eventId,
+          operationId: crypto.randomUUID(),
           action: "match",
           testRunId,
           metadata: { videoId: event.videoId, source: event.source }
@@ -737,6 +911,7 @@ export default function DetectorPage({ session }) {
         body: JSON.stringify({
           targetType: "finish_event",
           targetId: run.finishEventId,
+          operationId: crypto.randomUUID(),
           action: "match",
           testRunId: suggestion.testRunId,
           metadata: { videoId: run.videoId, source: run.finishEventSource, acceptedSuggestion: suggestion }
@@ -775,13 +950,26 @@ export default function DetectorPage({ session }) {
   }
 
   async function quickComplete(run, action) {
+    if (quickActionPending.current) return;
     if (requiresRetestConfirmation(run)) {
       setModalInitialAction(action);
       setModalRun(run);
       return;
     }
+    try {
+      await saveAction(run, action, false);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function saveAction(run, action, retestConfirmed) {
+    if (quickActionPending.current) throw new Error("Another review action is in progress.");
+    quickActionPending.current = true;
     setQuickSaving(`${run.testRunId}:${action}`);
     setError("");
+    setNotice("");
+    setUndoAction(null);
     try {
       const response = await fetch("/api/actions/complete", {
         method: "POST",
@@ -789,44 +977,74 @@ export default function DetectorPage({ session }) {
         body: JSON.stringify({
           testRunId: run.testRunId,
           action,
-          retestConfirmed: true,
+          expectedActionId: run.latestActionId || run.currentActionId || "",
+          operationId: crypto.randomUUID(),
+          retestConfirmed,
           replacePrevious: run.queueStatus === "action_conflict"
         })
       });
-      const payload = await response.json();
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not save action.");
-      if (payload.actionId || payload.resolutionId) {
-        setUndoAction({ actionId: payload.actionId || "", resolutionId: payload.resolutionId || "", run, action, label: actionLabel(action) });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) {
+        if (response.status === 409 || response.status === 404) {
+          setModalRun(null);
+          setModalInitialAction("");
+          await refresh();
+          setError(payload.error || "This item changed. Review the refreshed queue.");
+          return;
+        }
+        throw new Error(payload.error || "Could not verify the save. Check History.");
       }
-      if (payload.corrected) {
+      const standalone = run.testRunId.startsWith("finish_event:");
+      if (payload.test?.testRunId !== run.testRunId || (!payload.duplicate &&
+          (!payload.undoToken || !(standalone ? payload.resolutionId : payload.actionId)))) {
+        throw new Error("Could not verify the save receipt. Check History.");
+      }
+      if (!payload.duplicate) {
+        setUndoAction({
+          actionId: standalone ? "" : payload.actionId, resolutionId: standalone ? payload.resolutionId : "",
+          undoToken: payload.undoToken, run, action, label: actionLabel(action)
+        });
+      }
+      const read = await refresh();
+      if (payload.conflict || read.runs?.some((item) => item.testRunId === run.testRunId && item.queueStatus === "action_conflict")) {
+        setNotice("The saved decision still conflicts with the recorded result.");
+      } else if (payload.duplicate) {
+        setNotice("This decision was already recorded.");
+      } else if (read.ok && payload.corrected) {
         setNotice(`Conflict resolved. ${actionLabel(action)} now replaces the previous recorded decision.`);
       }
-      await refresh();
-    } catch (err) {
-      setError(err.message);
     } finally {
+      quickActionPending.current = false;
       setQuickSaving("");
     }
   }
 
   async function undoCompletedAction() {
-    if (!undoAction?.actionId && !undoAction?.resolutionId) return;
+    if (quickActionPending.current || !undoAction?.undoToken || undoAction.busy || (!undoAction.actionId && !undoAction.resolutionId)) return;
+    quickActionPending.current = true;
     const current = undoAction;
     setUndoAction((value) => value ? { ...value, busy: true } : value);
     try {
       const response = await fetch("/api/actions/undo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actionId: current.actionId, resolutionId: current.resolutionId })
+        body: JSON.stringify({ actionId: current.actionId, resolutionId: current.resolutionId, undoToken: current.undoToken })
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not undo action.");
-      setUndoAction(null);
-      setNotice(`${current.label} was undone. The test is back in the queue.`);
+      if (!response.ok || !payload.ok) {
+        if (response.status === 409) await refresh();
+        throw new Error(payload.error || "Could not undo action.");
+      }
+      if (current.resolutionId ? payload.resolutionId !== current.resolutionId : payload.actionId !== current.actionId) {
+        throw new Error("Could not verify the undo receipt. Check History.");
+      }
+      setNotice(`${current.label} was undone.`);
       await refresh();
     } catch (err) {
       setError(err.message || "Could not undo action.");
-      setUndoAction(null);
+    } finally {
+      quickActionPending.current = false;
+      setUndoAction((value) => value?.undoToken === current.undoToken ? null : value);
     }
   }
 
@@ -874,6 +1092,7 @@ export default function DetectorPage({ session }) {
   );
 
   useEffect(() => {
+    if (!displayedRuns.current) return;
     setScanChannels((current) => {
       const next = pruneChannelFilters(current, channels);
       return next.length === current.length && next.every((item, index) => item === current[index]) ? current : next;
@@ -886,8 +1105,7 @@ export default function DetectorPage({ session }) {
     return runs.filter((run) => {
       const runChannel = displayChannel(run);
       if (viewChannel !== "all" && runChannel !== viewChannel) return false;
-      if (viewType !== "all" && run.testType !== viewType) return false;
-      if (resultFilter !== "all" && !matchesResultFilter(run, resultFilter)) return false;
+      if (!matchesDetectorScope(run, viewType, resultFilter, matchesResultFilter)) return false;
       if (finishWindow !== "all" && !matchesFinishWindow(run, finishWindow)) return false;
       if (retestFilter === "only" && !run.possibleRetest) return false;
       if (retestFilter === "hide" && run.possibleRetest) return false;
@@ -935,7 +1153,13 @@ export default function DetectorPage({ session }) {
   );
   const primaryScanChannels = channels.filter((item) => item === "all" || isPrimaryScanChannel(item));
   const extraScanChannels = channels.filter((item) => item !== "all" && !isPrimaryScanChannel(item));
-  const recentPassiveStudioData = hasFreshConnectorData(connectorStatus, scanChannels);
+  const coveredChannels = coverageChannelNames({connectorConfig, runs: [], selectedChannels: scanChannels});
+  const recentPassiveStudioData = hasFreshConnectorData(connectorStatus, checkOperation?.channels?.length ? checkOperation.channels : coveredChannels, clock, undefined, checkOperation?.testType || scanType);
+  const failedScan = lastScan?.status === "failed" || staleScan(lastScan, clock);
+  const needsUpdate = connectorStatus.some(d=>d.active && isOlderVersion(d.version,"2.0.0")) &&
+    !connectorStatus.some(d=>d.active && !isOlderVersion(d.version,"2.0.0"));
+  const attention = failedScan || needsUpdate || lastScan?.warnings?.length || checkOperation?.extension === "warn" && !checkOperation.stopped;
+  const firstLoad = loading && !lastRead;
 
   return (
     <AppShell session={session} active="detector">
@@ -943,40 +1167,45 @@ export default function DetectorPage({ session }) {
         <section className="detector-command-center">
           <header className="detector-command-header">
             <div className="detector-heading">
-              <p className="eyebrow">Shared team queue</p>
-              <h2>Real finish tracker</h2>
+              <h2>Finish inbox</h2>
+              <span className="inbox-subtitle">{firstLoad ? "Loading queue" : !lastRead ? "Queue unavailable" : countNewToday(runs) + " finished today · " + runs.length + " active"}</span>
             </div>
             <div className="detector-command-meta">
               <DetectorHealthIndicators
+                failedScan={failedScan}
                 lastSuccessfulScan={lastSuccessfulScan}
                 connectorStatus={connectorStatus}
                 connectorConfigured={connectorConfig?.configured}
               />
+              <button type="button" className={"activity-open"+(attention?" attention":"")} onClick={()=>setActivity(true)} aria-haspopup="dialog">
+                <Activity size={16}/>Activity
+              </button>
               <div className="detector-view-toggle segmented" aria-label="Detector view">
-                <button className={detectorView === "classic" ? "active" : ""} onClick={() => setViewMode("classic")} type="button">Classic</button>
-                <button className={detectorView === "board" ? "active" : ""} onClick={() => setViewMode("board")} type="button">Channel Board</button>
+                <button className={detectorView === "classic" ? "active" : ""} aria-pressed={detectorView === "classic"} onClick={() => setViewMode("classic")} type="button"><LayoutGrid size={15}/>Classic</button>
+                <button className={detectorView === "board" ? "active" : ""} aria-pressed={detectorView === "board"} onClick={() => setViewMode("board")} type="button"><Rows3 size={16}/>Channel Board</button>
               </div>
             </div>
           </header>
           <div className="daily-command-strip">
-            <div className="daily-command-title">
-              <span className="eyebrow">Daily check</span>
-              <strong>Find finished tests</strong>
-            </div>
             <div className="scan-channel-control command-channel-control">
               <span className="filter-label">Scan channels</span>
               <div className="command-channel-row">
                 <div className="scan-channel-chips" aria-label="Scan channels">
                   {primaryScanChannels.map((item) => {
                     const active = item === "all" ? scanChannels.length === 0 : scanChannels.includes(item);
-                    return <button key={item} type="button" className={active ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>{item === "all" ? "All" : item}</button>;
+                    return <button key={item} type="button" aria-pressed={active} disabled={scanBusy} className={active ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>
+                      {item === "all" ? "All" : <>
+                        <ChannelAvatar channel={item} logoUrl={logos[item] || runs.find(r => displayChannel(r) === item && r.youtubeChannelThumbnailUrl)?.youtubeChannelThumbnailUrl} />
+                        {item}{active && <Check size={14}/>}
+                      </>}
+                    </button>;
                   })}
                 </div>
                 {extraScanChannels.length ? (
                   <details className="more-scan-channels command-more-channels">
-                    <summary>More</summary>
+                    <summary>More <ChevronDown size={13}/>{scanChannels.some(c => extraScanChannels.includes(c)) ? " (" + scanChannels.filter(c => extraScanChannels.includes(c)).length + ")" : ""}</summary>
                     <div className="scan-channel-chips compact" aria-label="More scan channels">
-                      {extraScanChannels.map((item) => <button key={item} type="button" className={scanChannels.includes(item) ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>{item}</button>)}
+                      {extraScanChannels.map((item) => <button disabled={scanBusy} aria-pressed={scanChannels.includes(item)} key={item} type="button" className={scanChannels.includes(item) ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>{item}</button>)}
                     </div>
                   </details>
                 ) : null}
@@ -985,23 +1214,30 @@ export default function DetectorPage({ session }) {
             <div className="filter-control scan-type-control command-type-control">
               <span className="filter-label">Test type</span>
               <div className="segmented" aria-label="Scan type">
-                {["all", "title", "thumbnail"].map((item) => <button key={item} className={scanType === item ? "active" : ""} onClick={() => setScanType(item)} type="button">{item === "all" ? "All" : titleCase(item)}</button>)}
+                {["all", "title", "thumbnail"].map((item) => <button key={item} aria-pressed={scanType === item} disabled={scanBusy} className={scanType === item ? "active" : ""} onClick={() => setScanType(item)} type="button">{item === "all" ? "All" : titleCase(item)}</button>)}
               </div>
             </div>
-            {scanning || checkOperation?.running ? (
+            <div className="check-actions">
+            {scanBusy ? (
               <button className="secondary-button primary-check-button stop-check-button" onClick={stopChecking} disabled={stoppingScan}>
                 <Square size={15} />
                 {stoppingScan ? "Stopping safely" : "Stop check"}
               </button>
             ) : (
-              <button className="primary-button primary-check-button" onClick={checkForFinishedTests}>
+              <button className="primary-button primary-check-button" title={scanScopeSummary(scanChannels, scanType)} disabled={firstLoad} onClick={() => checkForFinishedTests()}>
                 <BellRing size={18} />
                 Check now
               </button>
             )}
+              <button className="icon-button scan-tools-trigger" aria-label="Scan tools and diagnostics" title="Scan tools and diagnostics" onClick={() => setScanTools(true)}><Settings2 size={18}/></button>
+            </div>
           </div>
           <div className="command-footer">
-            <span>{scanScopeSummary(scanChannels, scanType)} · Studio signals, Sheets, and YouTube metadata</span>
+            <StudioPulse devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
+              channels={coveredChannels} type={scanType} />
+            {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
+            {needsUpdate && <div className="sync-delay" role="status">Extension 2.0 is needed to verify Studio reads. <a href="/extension">Update extension</a></div>}
+            {failedScan && !scanBusy && <div className="sync-delay" role="alert">Latest refresh {lastScan?.status === "failed" ? "failed" : "stopped reporting"}. Earlier results may be stale. <button onClick={()=>setActivity(true)}>See what happened</button></div>}
             {checkOperation ? <UnifiedCheckStatus operation={checkOperation} recentPassiveStudioData={recentPassiveStudioData} /> : null}
           </div>
         </section>
@@ -1009,10 +1245,11 @@ export default function DetectorPage({ session }) {
         {scanning ? <ScanProgress scan={lastScan} lastSuccessfulScan={lastSuccessfulScan} progress={scanProgress} scanning stopping={stoppingScan} /> : null}
 
         <section className="review-queue-panel">
-          <Summary summary={summary} runs={runs} />
+          <ReviewMetrics channel={viewChannel} runs={channelScopedRuns} selected={resultFilter} loading={loading && !runs.length}
+            select={filter => { clearViewFilters(); setViewChannel(viewChannel); setResultFilter(filter); }} />
           <QueueTrustState operation={checkOperation} scan={lastSuccessfulScan || lastScan} recentPassiveStudioData={recentPassiveStudioData} />
 
-        <section className="filters">
+        <section className="filters" aria-label="View filters">
           <label>
             View channel
             <select value={viewChannel} onChange={(event) => setViewChannel(event.target.value)}>
@@ -1026,8 +1263,9 @@ export default function DetectorPage({ session }) {
           <div className="filter-control test-type-control">
             <span className="filter-label">View type</span>
             <div className="segmented" aria-label="View type">
-              {["all", "title", "thumbnail"].map((item) => (
+              {["all", "title", "thumbnail", "unknown"].map((item) => (
                 <button
+                  aria-pressed={viewType === item}
                   key={item}
                   className={viewType === item ? "active" : ""}
                   onClick={() => setViewType(item)}
@@ -1042,6 +1280,9 @@ export default function DetectorPage({ session }) {
             Show
             <select value={resultFilter} onChange={(event) => setResultFilter(event.target.value)}>
               <option value="actionable">Action needed</option>
+              <option value="studio_inbox">Studio only</option>
+              <option value="disputed">Conflicting results</option>
+              <option value="monitoring">Monitoring</option>
               <option value="all">Everything</option>
               <option value="action_conflict">Action conflict</option>
               <option value="confirmed">Confirmed finished</option>
@@ -1075,11 +1316,12 @@ export default function DetectorPage({ session }) {
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Search video, ID, channel"
               />
+              {search && <button type="button" className="search-reset" aria-label="Clear search" onClick={() => setSearch("")}><X size={14}/></button>}
             </span>
           </label>
           <div className="advanced-filter">
             <span className="filter-label">Options</span>
-            <button className="secondary-button" onClick={() => setAdvancedOpen((value) => !value)}>
+            <button aria-expanded={advancedOpen} className="secondary-button" onClick={() => setAdvancedOpen((value) => !value)}>
               <Filter size={16} />
               More
               <ChevronDown size={16} />
@@ -1123,46 +1365,50 @@ export default function DetectorPage({ session }) {
                 <X size={14} />
                 Reset {activeViewFilterCount} filter{activeViewFilterCount === 1 ? "" : "s"}
               </button>
-            ) : <em>Default review view</em>}
+            ) : null}
+            <button className="quiet-button compact-button" type="button" onClick={() => refresh()} disabled={loading || scanBusy} title="Reload shared results without scanning">
+              <RefreshCw size={13} className={loading ? "is-syncing" : ""} />{loading ? "Updating" : "Refresh inbox"}
+            </button>
           </div>
         </section>
+        </section>
 
-        <details className="detector-operations-drawer" id="scan-health">
-          <summary>
-            <span><InfoIcon size={17} /><strong>Scan health and advanced tools</strong></span>
-            <small>{connectorSummary(connectorStatus)} · Last update {lastSuccessfulScan?.completedAt ? formatDateTime(lastSuccessfulScan.completedAt) : "never"}</small>
-          </summary>
+        {activity && <CheckActivity busy={Boolean(scanBusy)} onClose={()=>setActivity(false)} />}
+        {scanTools && <DetectorDialog panel label="Scan tools and diagnostics" onClose={() => setScanTools(false)}>
+          <div className="scan-tools-sheet">
+            <header><h2>Scan tools</h2><button className="icon-button" title="Close scan tools" onClick={() => setScanTools(false)}><X size={18}/></button></header>
+            <p className="muted">{scanScopeSummary(scanChannels,scanType)}</p>
           <div className="detector-operations-content">
             <div className="advanced-scan-actions">
-              <button className="secondary-button full-refresh-button" onClick={fullRefresh} disabled={scanning || checkOperation?.running}>
+              <button className="secondary-button full-refresh-button" onClick={() => { setScanTools(false); fullRefresh(); }} disabled={scanning || checkOperation?.running}>
                 <RefreshCw size={17} /> Full refresh all sources
               </button>
               <label className="refresh-thumb-toggle">
                 <input type="checkbox" checked={refreshThumbnails} onChange={(event) => setRefreshThumbnails(event.target.checked)} />
                 Rebuild thumbnail previews during full refresh
               </label>
-              <p>Use Full refresh after changing sources or when rows disappear. Thumbnail rebuild is only needed when card images are stale.</p>
+              <p>Full refresh checks all sources and previews missing rows without removing them.</p>
             </div>
             <ExtensionQuickCheck
               request={extensionRequest}
               bridge={extensionBridge}
               extensionActive={connectorStatus.some((item) => item.active)}
-              onCheck={() => sendExtensionCommand("check-studio-now")}
+              onCheck={() => { setScanTools(false); sendExtensionCommand("check-studio-now"); }}
               onOpenNotifications={() => sendExtensionCommand("open-notification-page")}
-              onPasteMiss={() => setMissedTextModalOpen(true)}
+              onPasteMiss={() => { setScanTools(false); setMissedTextModalOpen(true); }}
             />
             <ConnectorCoveragePanel connectorConfig={connectorConfig} connectorStatus={connectorStatus} runs={runs} selectedChannels={scanChannels} />
             {!scanning ? <ScanProgress scan={lastScan} lastSuccessfulScan={lastSuccessfulScan} progress={scanProgress} scanning={false} /> : null}
             <ExtensionScanReceipt connectorStatus={connectorStatus} compact />
           </div>
-        </details>
-        </section>
+          </div>
+        </DetectorDialog>}
 
-        {error ? <div className="error-banner">{error}</div> : null}
-        {notice ? <div className="warning-banner">{notice}</div> : null}
+        {error ? <div className="error-banner" role="alert">{error} <button className="quiet-button" disabled={loading || scanBusy} onClick={() => refresh()}>Reload inbox</button></div> : null}
+        {notice ? <div className="warning-banner" role="status">{notice} <button className="quiet-button" onClick={()=>setActivity(true)}>Activity</button></div> : null}
         {scanInfo ? <div className="info-banner">{scanInfo}</div> : null}
-        {loading ? <div className="empty-state">Loading queue</div> : null}
-        {!loading && filtered.length === 0 ? (
+        {firstLoad ? <div className="queue-loading" role="status" aria-label="Loading queue"><i/><i/><i/></div> : null}
+        {!loading && lastRead && filtered.length === 0 ? (
           <div className="empty-state queue-empty-state">
             <strong>{selectedChannelHasNoActionableWork ? `No ${viewChannel} tests need action` : "No tests match this view"}</strong>
             <span>
@@ -1215,7 +1461,7 @@ export default function DetectorPage({ session }) {
             onIgnore={ignoreRun}
             onScanChannel={scanChannelNow}
             quickSaving={quickSaving}
-            scanning={scanning}
+            scanning={scanBusy}
             openedStudioRuns={openedStudioRuns}
             onStudioOpen={markStudioOpened}
             collapsedChannels={collapsedChannels}
@@ -1245,6 +1491,7 @@ export default function DetectorPage({ session }) {
         )}
       </main>
       {selected ? (
+        <DetectorDialog label="Test details" panel busy={Boolean(quickSaving)} onClose={() => setSelected(null)}>
         <DetailDrawer
           run={selected}
           onClose={() => setSelected(null)}
@@ -1253,20 +1500,17 @@ export default function DetectorPage({ session }) {
           onAcceptMatch={matchUnregisteredRun}
           quickSaving={quickSaving}
         />
+        </DetectorDialog>
       ) : null}
       {modalRun ? (
         <DoneModal
           run={modalRun}
           onClose={() => setModalRun(null)}
           initialAction={modalInitialAction}
-          onDone={async (payload) => {
-            if (payload?.actionId || payload?.resolutionId) {
-              const savedAction = payload.savedAction || payload.test?.latestAction || modalInitialAction || "Done";
-              setUndoAction({ actionId: payload.actionId || "", resolutionId: payload.resolutionId || "", run: modalRun, action: savedAction, label: actionLabel(savedAction) });
-            }
-            setModalRun(null);
+          onDone={async (action, retestConfirmed) => {
+            await saveAction(modalRun, action, retestConfirmed);
+            setModalRun((current) => current === modalRun ? null : current);
             setModalInitialAction("");
-            await refresh();
           }}
         />
       ) : null}
@@ -1289,48 +1533,12 @@ export default function DetectorPage({ session }) {
   );
 }
 
-function Summary({ summary, runs = [] }) {
-  const ready = (summary?.actionConflict || 0) + (summary?.confirmedFinished || summary?.newlyFinished || 0);
-  const newToday = countNewToday(runs);
-  const background = [
-    ["Observed", summary?.appliedChangeObserved || 0],
-    ["Manual check", summary?.pastDueCheck || 0],
-    ["Watching", summary?.watching || 0],
-    ["Missing data", summary?.missingData || 0],
-    ["Unregistered", summary?.unregisteredSignals || 0],
-    ["Total active", summary?.total || 0]
-  ];
-  return (
-    <section className="queue-overview">
-      <div className="queue-overview-title">
-        <span className="eyebrow">All-channel review queue</span>
-        <h3><strong>{ready}</strong> ready to review</h3>
-        <em>{newToday ? `${newToday} new today` : "No new finishes today"}</em>
-      </div>
-      <div className="queue-overview-metrics">
-        <span className="managed"><strong>{summary?.appManagedRuns || 0}</strong> Studio-only</span>
-        <span className="coverage"><strong>{summary?.uncovered || 0}</strong> need coverage</span>
-      </div>
-      {ready ? (
-        <a className="queue-review-button" href="/review">
-          Review now
-          <ArrowRight size={16} />
-        </a>
-      ) : <span className="queue-clear-indicator"><Check size={15} /> Queue clear</span>}
-      <details className="background-counts queue-background-counts">
-        <summary>Monitoring totals</summary>
-        <div>{background.map(([label, value]) => <span key={label}>{label} <strong>{value}</strong></span>)}</div>
-      </details>
-    </section>
-  );
-}
-
-function DetectorHealthIndicators({ lastSuccessfulScan, connectorStatus = [], connectorConfigured = false }) {
+function DetectorHealthIndicators({ lastSuccessfulScan, failedScan, connectorStatus = [], connectorConfigured = false }) {
   const scanAt = lastSuccessfulScan?.completedAt || "";
   const scanAge = scanAt ? Date.now() - new Date(scanAt).valueOf() : Number.POSITIVE_INFINITY;
   const cachedSourceCount = (lastSuccessfulScan?.warnings || []).filter(isCachedSourceWarning).length;
-  const scanTone = !scanAt || scanAge > 24 * 60 * 60 * 1000 || cachedSourceCount ? "warn" : "ok";
-  const scanLabel = !scanAt
+  const scanTone = failedScan || !scanAt || scanAge > 24 * 60 * 60 * 1000 || cachedSourceCount ? "warn" : "ok";
+  const scanLabel = failedScan ? "Refresh incomplete" : !scanAt
     ? "Queue not scanned"
     : scanAge > 24 * 60 * 60 * 1000
       ? "Queue is stale"
@@ -1357,14 +1565,14 @@ function DetectorHealthIndicators({ lastSuccessfulScan, connectorStatus = [], co
           {studioLabel}
         </span>
       </div>
-      <small>Last scan {scanAt ? `${relativeAgeShort(scanAt)} · ${formatDateTime(scanAt)}` : "not completed"}</small>
+      <small>Last success {scanAt ? `${relativeAgeShort(scanAt)} · ${formatDateTime(scanAt)}` : "not recorded"}</small>
     </div>
   );
 }
 
 function QueueTrustState({ operation, scan, recentPassiveStudioData = false }) {
   const cachedWarnings = (scan?.warnings || []).filter(isCachedSourceWarning);
-  const studioUnavailable = operation?.extension === "warn" && operation?.refresh === "ok";
+  const studioUnavailable = operation?.extension === "warn" && operation?.extensionStatus !== "partial" && operation?.refresh === "ok";
   if (!studioUnavailable && !cachedWarnings.length) return null;
   return (
     <div className="queue-trust-state" role="status">
@@ -1379,7 +1587,7 @@ function QueueTrustState({ operation, scan, recentPassiveStudioData = false }) {
       {cachedWarnings.length ? (
         <span className="cached-source">
           <strong>Cached source in use</strong>
-          One linked workbook could not be read; its existing rows may be stale.
+          {cachedWarnings.length} source warning{cachedWarnings.length === 1 ? "" : "s"} · Earlier rows may be stale.
         </span>
       ) : null}
     </div>
@@ -1387,15 +1595,13 @@ function QueueTrustState({ operation, scan, recentPassiveStudioData = false }) {
 }
 
 function UnifiedCheckStatus({ operation, recentPassiveStudioData = false }) {
-  const liveCheckUnavailable = operation.extension === "warn";
+  const partial = operation.extensionStatus === "partial";
   const stopped = operation.refresh === "stopped" || operation.stopped;
   return (
-    <div className={`unified-check-status ${stopped ? "stopped" : operation.refresh === "error" ? "error" : operation.extension === "warn" ? "warn" : operation.running ? "running" : "ok"}`}>
-      <span>{operation.extension === "running" ? "Studio: checking" : operation.extension === "ok" ? "Studio: checked" : recentPassiveStudioData ? "Studio: recent data" : "Studio: unavailable"}</span>
+    <div role="status" className={`unified-check-status ${stopped ? "stopped" : operation.refresh === "error" ? "error" : operation.extension === "warn" || operation.warnings ? "warn" : operation.running ? "running" : "ok"}`}>
+      <span>{operation.extension === "ok" ? "Studio: checked" : stopped ? "Studio: stopped" : operation.extension === "running" ? operation.extensionStatus === "queued" ? "Studio: waiting for Chrome" : "Studio: checking" : partial ? "Studio: partial" : recentPassiveStudioData ? "Studio: recent data" : "Studio: unavailable"}</span>
       <span>{operation.refresh === "pending" ? "Queue: waiting" : operation.refresh === "running" ? "Queue: updating" : operation.refresh === "ok" ? "Queue: updated" : stopped ? "Queue: stopped" : "Queue: failed"}</span>
-      <strong>{liveCheckUnavailable && recentPassiveStudioData && operation.refresh === "ok"
-        ? "Queue updated with recent passive Studio signals. The live bell check did not respond."
-        : operation.message}</strong>
+      <strong>{operation.running && operation.extension === "running" && operation.extensionMessage ? operation.extensionMessage : operation.message}</strong>
     </div>
   );
 }
@@ -1403,7 +1609,7 @@ function UnifiedCheckStatus({ operation, recentPassiveStudioData = false }) {
 function countNewToday(runs) {
   const today = new Date().toLocaleDateString();
   return runs.filter((run) => {
-    const value = run.finishEventOccurredAt || run.finishEventAt || run.effectiveFinishDate || run.finishDate;
+    const value = run.finishEventOccurredAt || run.finishDate;
     if (!value || !["confirmed_finished", "action_conflict"].includes(run.queueStatus)) return false;
     const date = new Date(value);
     return !Number.isNaN(date.getTime()) && date.toLocaleDateString() === today;
@@ -1800,7 +2006,7 @@ function ExtensionQuickCheck({ request, bridge, extensionActive, onCheck, onOpen
         <span className="eyebrow">Real signal scan</span>
         <h3>Check YouTube bell</h3>
         <p>
-          Checks open Studio and YouTube tabs in the background. It only opens YouTube when you click Open YouTube home.
+          Checks open tabs first. If recovery is enabled, missing Studio channels may open in the background.
         </p>
         <div className={`extension-bridge-status ${bridgeTone}`}>
           <strong>
@@ -1953,9 +2159,7 @@ function ChannelBoard({
   onToggleCollapsed
 }) {
   const lanes = buildBoardLanes(runs);
-  if (!lanes.length) {
-    return <div className="empty-state">No board items match the current filters.</div>;
-  }
+  if (!lanes.length) return null;
 
   return (
     <section className="channel-board">
@@ -2000,7 +2204,7 @@ function BoardLane({
 }) {
   const coverage = boardCoverageForLane({ lane, connectorConfig, connectorStatus });
   const readyCount = lane.runs.filter((run) =>
-    ["action_conflict", "confirmed_finished", "applied_change_observed"].includes(run.queueStatus)
+    isActionableQueueStatus(run.queueStatus)
   ).length;
   const manualCount = lane.runs.filter((run) => run.queueStatus === "past_due_check").length;
   return (
@@ -2022,9 +2226,9 @@ function BoardLane({
           <span><strong>{manualCount}</strong> manual</span>
         </div>
         <div className="board-lane-actions">
-          <button className="secondary-button" type="button" onClick={() => onScanChannel(lane.channel)} disabled={scanning}>
+          <button className="secondary-button" type="button" onClick={() => onScanChannel([...new Set(lane.runs.map(displayChannel).filter(Boolean))])} disabled={scanning}>
             <RefreshCw size={16} />
-            Scan channel
+            {lane.channel === OTHER_CHANNELS_LABEL ? "Check group" : "Check channel"}
           </button>
         </div>
       </div>
@@ -2052,7 +2256,7 @@ function BoardLane({
 function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving, opened, onStudioOpen }) {
   const result = cardResult(run);
   const quickActions = quickActionOptions(run);
-  const TypeIcon = run.testType === "thumbnail" ? Image : Type;
+  const TypeIcon = run.testType === "thumbnail" ? Image : run.testType === "title" ? Type : CircleHelp;
   return (
     <article
       className={`board-card ${statusKey(run)} ${run.testType}-test result-${result.key}${opened ? " studio-opened" : ""}`}
@@ -2069,7 +2273,7 @@ function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSavin
           <div className="card-badges">
             <span className={`type-pill ${run.testType}-type`}>
               <TypeIcon size={14} />
-              {titleCase(run.testType)}
+              {run.testType === "unknown" ? "Type unknown" : titleCase(run.testType)}
             </span>
             <span className={`result-pill ${result.tone}`}>{result.label}</span>
           </div>
@@ -2078,7 +2282,7 @@ function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSavin
           {isAppManagedRun(run) || run.unregistered ? (
             <div className="board-card-context">
               {isAppManagedRun(run) ? <span className="badge app-managed">Studio finish · Not linked to sheet</span> : null}
-              {run.unregistered ? <span className="badge warning">Not in A/B sheet</span> : null}
+              {run.unregistered ? <span className="badge warning">No unique sheet match</span> : null}
               {run.unregistered && run.signalResolution?.bestSuggestion ? <span className="signal-resolution-note">Possible row: {formatSuggestion(run.signalResolution.bestSuggestion)}</span> : null}
             </div>
           ) : null}
@@ -2092,13 +2296,13 @@ function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSavin
       <div className="board-card-actions">
         <a
           className={`studio-button primary-studio-action${opened ? " opened" : ""}`}
-          href={run.studioUrl || "#"}
+          href={studioDestination(run)}
           target="_blank"
           rel="noreferrer"
           onClick={() => onStudioOpen(run)}
         >
           {opened ? <Check size={17} /> : <ExternalLink size={17} />}
-          {opened ? "Opened Studio" : "Open Studio"}
+          {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
         </a>
         <div className="quick-actions" aria-label="Quick outcome actions">
           {quickActions.map((action) => (
@@ -2113,6 +2317,9 @@ function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSavin
             </button>
           ))}
         </div>
+        <button className="mini-icon-button" title="More outcomes" aria-label="More outcomes" disabled={Boolean(quickSaving)} onClick={() => onDone(run)}>
+          <Ellipsis size={16} />
+        </button>
         <button className="mini-icon-button" title="Details" aria-label="Open details" onClick={() => onDetails(run)}>
           <InfoIcon size={14} />
         </button>
@@ -2170,12 +2377,6 @@ function ChannelGroup({
         if (!runs.length) return null;
         return (
           <div className={`status-section status-section-${section}`} key={section}>
-            {section === "watching" ? (
-              <div className="workflow-divider">
-                <span>Still watching</span>
-                <em>No confirmed finish signal yet</em>
-              </div>
-            ) : null}
             <div className="section-title">
               <span>{SECTION_LABELS[section]}</span>
               <span>{runs.length}</span>
@@ -2206,7 +2407,7 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
   const result = cardResult(run);
   const channel = displayChannel(run);
   const quickActions = quickActionOptions(run);
-  const TypeIcon = run.testType === "thumbnail" ? Image : Type;
+  const TypeIcon = run.testType === "thumbnail" ? Image : run.testType === "title" ? Type : CircleHelp;
   return (
     <article
       className={`test-card ${statusKey(run)} ${run.testType}-test result-${result.key}${opened ? " studio-opened" : ""}`}
@@ -2223,14 +2424,7 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
           {channel || "Unknown channel"}
         </span>
         <span className="card-top-actions">
-          <button
-            className="mini-icon-button"
-            title="Copy video ID"
-            aria-label="Copy video ID"
-            onClick={() => copyText(run.videoId)}
-          >
-            <Clipboard size={14} />
-          </button>
+          <CopyVideoId id={run.videoId} />
           <button
             className="mini-icon-button"
             title="Details"
@@ -2245,18 +2439,18 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
       <div className="card-badges">
         <span className={`type-pill ${run.testType}-type`}>
           <TypeIcon size={14} />
-          {titleCase(run.testType)} test
+          {run.testType === "unknown" ? "Type unknown" : titleCase(run.testType) + " test"}
         </span>
         <span className={`result-pill ${result.tone}`}>{result.label}</span>
       </div>
+      <h4 className="card-video-title">{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
       <CardVisual run={run} result={result} />
       <div className="card-copy">
-        <h4>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
         <p className="outcome compact">{outcomeLabel(run)}</p>
         {isAppManagedRun(run) || run.unregistered || requiresRetestConfirmation(run) ? (
           <div className="card-context">
             {isAppManagedRun(run) ? <span className="badge app-managed">Studio finish · Not linked to sheet</span> : null}
-            {run.unregistered ? <span className="badge warning">Not in A/B sheet</span> : null}
+            {run.unregistered ? <span className="badge warning">No unique sheet match</span> : null}
             {requiresRetestConfirmation(run) ? <span className="badge warning">Possible Retest</span> : null}
             {run.unregistered && run.signalResolution?.bestSuggestion ? (
               <span className="signal-resolution-note">Possible row: {formatSuggestion(run.signalResolution.bestSuggestion)}</span>
@@ -2273,13 +2467,13 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
         <div className="card-primary-actions">
           <a
             className={`studio-button primary-studio-action${opened ? " opened" : ""}`}
-            href={run.studioUrl || "#"}
+            href={studioDestination(run)}
             target="_blank"
             rel="noreferrer"
             onClick={() => onStudioOpen(run)}
           >
             {opened ? <Check size={18} /> : <ExternalLink size={18} />}
-            {opened ? "Opened Studio" : "Open Studio"}
+            {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
           </a>
           <div className="quick-actions" aria-label="Quick outcome actions">
             {quickActions.map((action) => (
@@ -2362,6 +2556,12 @@ function CardVisual({ run, result }) {
       </div>
     );
   }
+  if (run.finishEventText && (run.unregistered || isAppManagedRun(run))) {
+    return <div className="signal-excerpt">
+      <strong><BellRing size={14} />Studio notification</strong>
+      <span>{run.finishEventText.slice(0, 380)}</span>
+    </div>;
+  }
   return (
     <div className="card-visual visual-placeholder">
       <strong>{channelInitials(channel)}</strong>
@@ -2391,17 +2591,17 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
       ) : null}
       <a
         className={`studio-button wide${opened ? " opened" : ""}`}
-        href={run.studioUrl || "#"}
+        href={studioDestination(run)}
         target="_blank"
         rel="noreferrer"
         onClick={() => onStudioOpen(run)}
       >
         {opened ? <Check size={18} /> : <ExternalLink size={18} />}
-        {opened ? "Opened Studio" : "Open Studio"}
+        {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
       </a>
       <div className="detail-grid">
         <Info label="Video ID" value={run.videoId || "Missing"} />
-        <Info label="Source row" value={run.unregistered ? "Not registered in A/B sheet" : isAppManagedRun(run) ? "Studio finish · No matching sheet row" : `${run.sheetName} row ${run.rowNumber}`} />
+        <Info label="Source row" value={run.unregistered ? "No unique sheet match" : isAppManagedRun(run) ? "Studio finish · No matching sheet row" : `${run.sheetName} row ${run.rowNumber}`} />
         {run.duplicateCount ? <Info label="Merged copies" value={`${run.duplicateCount + 1} equivalent sheet rows`} /> : null}
         <Info label="Signal" value={signalSourceLabel(run)} />
         <Info label="Test lasted" value={testDurationLabel(run)} />
@@ -2518,6 +2718,7 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
   const [error, setError] = useState("");
 
   async function submit() {
+    if (busy) return;
     setError("");
     if (!action) {
       setError("Choose the outcome.");
@@ -2528,29 +2729,19 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
       return;
     }
     setBusy(true);
-    const response = await fetch("/api/actions/complete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        testRunId: run.testRunId,
-        action,
-        retestConfirmed: needsRetestConfirmation ? retestConfirmed : true,
-        replacePrevious: run.queueStatus === "action_conflict"
-      })
-    });
-    const payload = await response.json();
-    setBusy(false);
-    if (!response.ok || !payload.ok) {
-      setError(payload.error || "Could not save action.");
-      return;
+    try {
+      await onDone(action, needsRetestConfirmation && retestConfirmed);
+    } catch (err) {
+      setError(err.message || "Could not verify the save. Check History.");
+    } finally {
+      setBusy(false);
     }
-    onDone({ ...payload, savedAction: action });
   }
 
   return (
-    <div className="modal-backdrop">
+    <DetectorDialog onClose={onClose} busy={busy} label="Record outcome">
       <div className="modal">
-        <button className="icon-button modal-close" onClick={onClose} title="Close modal">
+        <button className="icon-button modal-close" disabled={busy} onClick={onClose} title="Close modal">
           <X size={18} />
         </button>
         <p className="eyebrow">Studio handled</p>
@@ -2579,10 +2770,10 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
         ) : null}
         {error ? <p className="form-error">{error}</p> : null}
         <button className="primary-button wide" onClick={submit} disabled={busy}>
-          {busy ? "Saving" : "Save Done"}
+          {busy ? "Saving" : "Save outcome"}
         </button>
       </div>
-    </div>
+    </DetectorDialog>
   );
 }
 
@@ -2616,9 +2807,9 @@ function MissedNotificationModal({ scanChannels, viewChannel, scanType, onClose,
   }
 
   return (
-    <div className="modal-backdrop">
+    <DetectorDialog onClose={onClose} busy={busy} label="Import notifications">
       <div className="modal missed-notification-modal">
-        <button className="icon-button modal-close" onClick={onClose} title="Close modal">
+        <button className="icon-button modal-close" disabled={busy} onClick={onClose} title="Close modal">
           <X size={18} />
         </button>
         <p className="eyebrow">Missed finish signals</p>
@@ -2657,7 +2848,7 @@ function MissedNotificationModal({ scanChannels, viewChannel, scanType, onClose,
           ) : null}
         </div>
       </div>
-    </div>
+    </DetectorDialog>
   );
 }
 
@@ -2676,8 +2867,9 @@ function requiresRetestConfirmation(run) {
 
 function ChannelAvatar({ channel, logoUrl, size = "small" }) {
   const label = channel || "Unknown channel";
-  if (logoUrl) {
-    return <img className={`channel-avatar ${size}`} src={logoUrl} alt="" loading="lazy" />;
+  const [failed, setFailed] = useState("");
+  if (logoUrl && failed !== logoUrl) {
+    return <img className={`channel-avatar ${size}`} src={logoUrl} alt="" loading="lazy" onError={() => setFailed(logoUrl)} />;
   }
   return <span className={`channel-avatar fallback ${size}`}>{channelInitials(label)}</span>;
 }
@@ -2785,7 +2977,7 @@ function testTypeRank(type) {
 }
 
 function runSortTime(run) {
-  const value = run.finishEventAt || run.effectiveFinishDate || run.startDate || run.updatedAt || "";
+  const value = run.finishEventOccurredAt || run.finishEventAt || run.finishDate || run.startDate || "";
   const time = new Date(value).valueOf();
   return Number.isFinite(time) ? time : 0;
 }
@@ -2802,7 +2994,7 @@ function isPriorityChannel(channel) {
 
 function isPrimaryScanChannel(channel) {
   const canonical = displayChannel(channel);
-  return ["Jotform", "AI Agents Podcast", "AI Agents"].includes(canonical);
+  return ["Jotform", "AI Agents Podcast", "AI Agents", "Apps"].includes(canonical);
 }
 
 function compareGroups(a, b) {
@@ -2819,6 +3011,7 @@ function matchesResultFilter(run, filter) {
   if (filter === "actionable") {
     return isActionableQueueStatus(run.queueStatus);
   }
+  if (filter === "disputed") return run.evidenceDisputed;
   if (filter === "action_conflict") return run.queueStatus === "action_conflict";
   if (filter === "confirmed") return run.queueStatus === "confirmed_finished";
   if (filter === "observed") return run.queueStatus === "applied_change_observed";
@@ -2868,8 +3061,9 @@ function tokenOverlap(a, b) {
 }
 
 function outcomeLabel(run) {
-  if (run.unregistered) return "Studio says this test finished, but no matching row exists in the configured A/B sheet.";
-  if (isAppManagedRun(run)) return "Confirmed by Studio; no matching A/B sheet row was found.";
+  if (run.evidenceDisputed) return "Studio reported different results for this test. Verify the outcome before deciding.";
+  if (run.unregistered) return "Studio finish without a unique test match.";
+  if (isAppManagedRun(run)) return run.testType === "unknown" ? "Studio did not specify title or thumbnail." : "Confirmed in YouTube Studio.";
   if (run.queueStatus === "action_conflict") return `Tool says ${run.latestAction}; sheet now says ${sheetResultText(run)}. Resolve before closing.`;
   if (run.queueStatus === "confirmed_finished") {
     if (run.finishEventSource === "studio_page_status") return "Studio edit page says this test finished";
@@ -2878,7 +3072,7 @@ function outcomeLabel(run) {
   }
   if (run.queueStatus === "applied_change_observed") return "Visible YouTube metadata changed to a B/C option";
   if (run.queueStatus === "past_due_check") return "No real finish signal yet; open Studio only if you want a manual check";
-  if (run.queueStatus === "uncovered") return "No active extension is watching this channel";
+  if (run.queueStatus === "uncovered") return "No recent verified Studio read for this channel";
   if (run.queueStatus === "watching") return "Active test; no real finish signal yet";
   if (run.status === "result_logged") return "Result already entered in sheet";
   if (run.status === "sheet_marked_done") return "Marked done in sheet";
@@ -2896,12 +3090,13 @@ function isCachedSourceWarning(value) {
 }
 
 function cardResult(run) {
+  if (run.evidenceDisputed) return {key: "unknown_result", label: "Verify result", tone: "warn"};
   const canonical = canonicalResultCard(run);
   if (run.unregistered) {
     return {
       key: canonical.key === "unknown_result" ? "unregistered" : canonical.key,
       label: canonical.label,
-      value: canonical.key === "unknown_result" ? "Not in A/B sheet" : canonical.value,
+      value: canonical.key === "unknown_result" ? "No unique sheet match" : canonical.value,
       tone: canonical.tone
     };
   }
@@ -3083,7 +3278,7 @@ function isRecommendedQuickAction(result, action) {
 }
 
 function matchesFinishWindow(run, windowValue) {
-  const signalDate = dateOnlyText(run.finishEventAt) || run.effectiveFinishDate;
+  const signalDate = dateOnlyText(run.finishEventOccurredAt || run.finishEventAt) || run.effectiveFinishDate;
   if (windowValue === "missing") return !signalDate;
   if (!signalDate) return false;
   const days = daysSince(signalDate);
@@ -3093,8 +3288,7 @@ function matchesFinishWindow(run, windowValue) {
 }
 
 function isStaleRunningScan(scan) {
-  if (scan?.status !== "running" || !scan.startedAt) return false;
-  return Date.now() - new Date(scan.startedAt).valueOf() > 10 * 60 * 1000;
+  return staleScan(scan);
 }
 
 function stillWorkingText(scan, progress) {
@@ -3126,26 +3320,25 @@ function hasUsefulDebugSignals(events = []) {
 }
 
 function signalDateLabel(run) {
-  if (run.finishEventNotificationAge) return normalizeNotificationAgeLabel(run.finishEventNotificationAge);
-  if (run.finishEventAt) return formatDateTimeWithExactAge(run.finishEventAt);
+  if (run.finishEventAt) return finishSignalTimeLabel(run);
   if (run.queueStatus === "past_due_check") return "Manual check";
-  if (run.effectiveFinishDate) return `Sheet ${formatDateWithExactAge(run.effectiveFinishDate)}`;
-  return "No signal yet";
+  return run.effectiveFinishDate ? "Sheet " + formatDateWithExactAge(run.effectiveFinishDate) : "No signal yet";
 }
 
 function cardSignalDateLabel(run) {
-  if (run.finishEventNotificationAge) return normalizeNotificationAgeLabel(run.finishEventNotificationAge);
-  if (run.finishEventAt) return exactDaysAgo(run.finishEventAt);
-  if (run.queueStatus === "past_due_check") return "Manual check";
-  if (run.effectiveFinishDate) return `Sheet · ${exactDaysAgo(`${run.effectiveFinishDate}T00:00:00`)}`;
-  return "No signal yet";
+  const stamp = run.finishEventOccurredAt || run.finishEventAt;
+  if (!stamp) {
+    if (run.queueStatus === "past_due_check") return "Manual check";
+    return run.effectiveFinishDate ? "Sheet · " + exactDaysAgo(run.effectiveFinishDate + "T00:00:00") : "No signal yet";
+  }
+  const prefix = run.finishEventNotificationAge ? "About " : !run.finishEventOccurredAt ? "Seen " : "";
+  const age = Date.now() - Date.parse(stamp);
+  return prefix + (age < 86400000 ? relativeAgeShort(stamp) : exactDaysAgo(stamp));
 }
 
 function finishSignalTimeLabel(run) {
-  const exactAge = run.finishEventNotificationAge ? normalizeNotificationAgeLabel(run.finishEventNotificationAge) : "";
-  if (run.finishEventAt && exactAge) return `${formatDateTime(run.finishEventAt)} · ${exactAge}`;
-  if (run.finishEventAt) return formatDateTimeWithExactAge(run.finishEventAt);
-  return exactAge || "No timestamp";
+  if (run.finishEventOccurredAt) return (run.finishEventNotificationAge ? "Estimated " : "") + formatDateTimeWithExactAge(run.finishEventOccurredAt);
+  return run.finishEventAt ? "Observed " + formatDateTimeWithExactAge(run.finishEventAt) : "No timestamp";
 }
 
 function signalSourceLabel(run) {
@@ -3165,16 +3358,13 @@ function testDurationLabel(run) {
   const start = new Date(`${run.startDate}T00:00:00`);
   const end = new Date(endDate);
   if (Number.isNaN(start.valueOf()) || Number.isNaN(end.valueOf()) || end < start) return "Unknown";
-  const hours = Math.max(1, Math.round((end - start) / 3600000));
-  if (hours < 36) return `${hours} hour${hours === 1 ? "" : "s"}`;
-  const days = Math.round(hours / 24);
-  return `${days} day${days === 1 ? "" : "s"}`;
+  const days = Math.round((end - start) / 86400000);
+  return days === 0 ? "Under a day" : (run.finishEventNotificationAge ? "About " : "") + days + (days === 1 ? " day" : " days");
 }
 
 function signalEndDate(run) {
-  if (run.finishEventAt) return run.finishEventAt;
-  if (run.effectiveFinishDate) return `${run.effectiveFinishDate}T00:00:00`;
-  return "";
+  if (run.finishEventOccurredAt && run.finishEventSource !== "metadata") return run.finishEventOccurredAt;
+  return run.finishDate ? run.finishDate + "T00:00:00" : "";
 }
 
 function matchStateLabel(run) {
@@ -3195,12 +3385,6 @@ function formatSuggestion(suggestion) {
 function dateOnlyText(value) {
   if (!value) return "";
   return String(value).slice(0, 10);
-}
-
-function connectorSummary(items = []) {
-  const active = items.filter((item) => item.active);
-  if (!active.length) return "Studio extension offline";
-  return "Extension online · See channel coverage below";
 }
 
 function latestExtensionScanReceipt(items = []) {
@@ -3236,38 +3420,16 @@ function buildConnectorCoverage({ connectorConfig, connectorStatus, runs, select
         openTabs.some((openTab) => sameChannel(openTab.channel, tab.label))
       )
   );
-  const statuses = channels.map((channel) => {
-    if (!connectorConfig?.configured) {
-      return {
-        channel,
-        state: "missing",
-        label: "Not configured"
-      };
-    }
+  const receipts = coverageReceipts(activeStatuses);
+  const statuses = channels.map(channel => {
     const watcher = findWatcherForChannel(channel, connectorConfig?.watcherTabs || []);
-    const hasOpenWatcher = watcher?.url
-      ? openUrls.some((url) => sameStudioTarget(url, watcher.url)) ||
-        openTabs.some((openTab) => sameChannel(openTab.channel, channel) || sameChannel(openTab.channel, watcher.label))
-      : openTabs.some((openTab) => sameChannel(openTab.channel, channel));
-    const channelStatus = activeStatuses.find((item) =>
-      (item.channels || []).some((candidate) => sameChannel(candidate, channel))
-    );
-    const latestChannelStatus = connectorStatus.find((item) =>
-      (item.channels || []).some((candidate) => sameChannel(candidate, channel)) ||
-      (item.payload?.studioTabs || []).some((tab) => sameChannel(tab.channel, channel))
-    );
-    const hasHeartbeat = Boolean(channelStatus);
-    const lastCheckedAt = channelStatus?.payload?.lastStudioScan?.checkedAt || latestChannelStatus?.payload?.lastStudioScan?.checkedAt || latestChannelStatus?.lastSeenAt || "";
-    const checkedAgo = relativeAgeShort(lastCheckedAt);
-    const scanFresh = isFreshExtensionScan(lastCheckedAt);
-    if (hasOpenWatcher) {
-      if (!scanFresh) return { channel, state: "heartbeat", label: `Scan stale${checkedAgo ? ` · ${checkedAgo}` : ""}`, lastCheckedAt };
-      return { channel, state: "watching", label: `Watching${checkedAgo ? ` · ${checkedAgo}` : ""}`, lastCheckedAt };
-    }
-    if (hasHeartbeat) {
-      return { channel, state: "heartbeat", label: `Open Studio tab needed${checkedAgo ? ` · ${checkedAgo}` : ""}`, lastCheckedAt };
-    }
-    return { channel, state: "missing", label: latestChannelStatus ? `Stale${checkedAgo ? ` · ${checkedAgo}` : ""}` : "Extension not connected", lastCheckedAt };
+    const id = watcher?.channelId || watcher?.url?.match(/channel\/([^/?#]+)/)?.[1];
+    const proof = channelProof(receipts, channel, id);
+    if (!proof) return {channel, state: "missing", label: "No recent verified read"};
+    const lastCheckedAt = proof.checkedAt;
+    const label = proof.committed ? "Verified" : proof.error || "Partial check";
+    return {channel, state: proof.committed ? "watching" : "heartbeat", lastCheckedAt,
+      label: label + " · " + relativeAgeShort(lastCheckedAt)};
   });
 
   const watching = statuses.filter((item) => item.state === "watching").length;
@@ -3293,7 +3455,7 @@ function buildConnectorCoverage({ connectorConfig, connectorStatus, runs, select
   if (missing || heartbeatOnly) {
     return {
       tone: "warn",
-      title: wrongStudioTabOpen ? "Studio tab is open, but not a watched channel" : "Some channels need an open Studio tab",
+      title: "Studio coverage incomplete",
       message:
         wrongStudioTabOpen
           ? "Open the watched channels from the extension so real finish notifications are captured for the right channels."
@@ -3306,8 +3468,8 @@ function buildConnectorCoverage({ connectorConfig, connectorStatus, runs, select
   }
   return {
     tone: "ok",
-    title: "Extension is watching selected channels",
-    message: `${watching} channel${watching === 1 ? " is" : "s are"} connected with an open Studio watcher.`,
+    title: "Selected channels verified",
+    message: `${watching} channel${watching === 1 ? " is" : "s are"} verified by recent Studio reads.`,
     versionWarning: outdated.length
       ? `Extension update available. Active version ${outdated[0]}, latest ${latestVersion}.`
       : "",
@@ -3631,12 +3793,38 @@ function clampPercent(value) {
   return Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
 }
 
-function copyText(value) {
-  if (!value) return;
-  navigator.clipboard?.writeText(value);
+function CopyVideoId({id}) {
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (!status) return;
+    const timeout = setTimeout(() => setStatus(""), 2000);
+    return () => clearTimeout(timeout);
+  }, [status]);
+  if (!id) return null;
+  return <button type="button" className="mini-icon-button" title={status || "Copy video ID"}
+    aria-label={status || "Copy video ID"} onClick={async () => {
+      try { await navigator.clipboard.writeText(id); setStatus("Copied"); }
+      catch { setStatus("Copy failed: " + id); }
+    }}>
+    {status === "Copied" ? <Check size={14}/> : <Clipboard size={14}/>}
+    {status && <span className="copy-feedback" role="status">{status}</span>}
+  </button>;
+}
+
+function notifyCheck(operation, warnings) {
+  if (!document.hidden) return;
+  const problem = operation.refresh === "error" || operation.extension === "warn" || warnings;
+  const title = operation.stopped ? "Check stopped" : problem ? "Check needs attention" : "Check complete";
+  notifyBrowser(title, operation.stopped ? "Open Activity for the last saved steps." :
+    problem ? "Open Detector > Activity for affected sources and next steps." : "The shared inbox is up to date.");
 }
 
 function notifyBrowser(title, body) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
-  new Notification(title, { body });
+  try {
+    const message = new Notification(title, { body });
+    message.onclick = () => { window.focus(); message.close(); };
+  } catch {
+    // System notification failures must never turn a committed scan into an error.
+  }
 }

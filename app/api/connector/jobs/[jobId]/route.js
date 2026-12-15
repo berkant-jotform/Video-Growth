@@ -11,7 +11,7 @@ export async function GET(request, { params }) {
     const job = await getConnectorScanJob(jobId);
     if (!job) return json({ ok: false, error: "Extension check was not found." }, { status: 404 });
     const connectorId = config.connectorDevice?.connectorId || new URL(request.url).searchParams.get("connectorId") || "";
-    if (job.claimedBy && connectorId && job.claimedBy !== connectorId) {
+    if (!connectorId || (job.claimedBy && job.claimedBy !== connectorId)) {
       return json({ ok: false, error: "This check belongs to another browser." }, { status: 403 });
     }
     return json({ ok: true, job }, { headers: { "Cache-Control": "private, no-store" } });
@@ -23,7 +23,10 @@ export async function GET(request, { params }) {
 export async function PATCH(request, { params }) {
   try {
     const config = await requireConnector(request);
-    const body = await request.json().catch(() => ({}));
+    const body = await request.json().catch(() => null);
+    if (!body || !["running", "claimed", "completed", "partial", "failed", "cancelled"].includes(body.status)) {
+      return json({ ok: false, error: "Invalid job update." }, { status: 400 });
+    }
     const { jobId } = await params;
     const connectorId = String(config.connectorDevice?.connectorId || body.connectorId || "").trim();
     const job = await updateConnectorScanJob(jobId, connectorId, body);

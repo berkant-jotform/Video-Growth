@@ -1,26 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Image from "next/image";
 
-export default function LoginForm() {
+export default function LoginForm({ mode }) {
   const [actorName, setActorName] = useState("");
   const [password, setPassword] = useState("");
-  const [passwordRequired, setPasswordRequired] = useState(true);
+  const team = mode === "team";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    fetch("/api/status")
-      .then((response) => response.json())
-      .then((payload) => {
-        setPasswordRequired(Boolean(payload?.configured?.sharedPassword));
-      })
-      .catch(() => {
-        setPasswordRequired(false);
-        setError("Could not check app readiness. You can still try to sign in.");
-      });
-  }, []);
 
   async function submit(event) {
     event.preventDefault();
@@ -59,30 +47,32 @@ export default function LoginForm() {
         <p className="eyebrow">YouTube A/B Tests</p>
         <h1>Open the detector</h1>
         <label>
-          Your name or initials
+          {team ? "Team account" : "Your name or initials"}
           <input
             value={actorName}
             maxLength={80}
-            autoComplete="name"
+            autoComplete={team ? "username" : "name"}
             required
             onChange={(event) => setActorName(event.target.value)}
           />
         </label>
-        {passwordRequired ? (
+        {team || mode === "shared" ? (
           <label>
-            Shared password
+            {team ? "Personal access key" : "Shared password"}
             <input
               type="password"
+              required
               autoComplete="current-password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
             />
           </label>
-        ) : (
-          <p className="muted">Password is disabled. Enter your initials to continue.</p>
-        )}
+        ) : null}
+        {mode === "initials" ? <p className="form-error" role="status">Initials only. Names are not verified. Anyone with access can change team settings.</p> : null}
+        {mode === "shared" ? <p className="muted">The shared password does not verify individual names.</p> : null}
+        {mode === "invalid" ? <p className="form-error" role="alert">Team login is misconfigured. Contact an administrator.</p> : null}
         {error ? <p className="form-error">{error}</p> : null}
-        <button className="primary-button" disabled={busy}>
+        <button className="primary-button" disabled={busy || mode === "invalid"}>
           {busy ? "Checking" : "Enter"}
         </button>
       </form>

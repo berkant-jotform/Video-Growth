@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
 import { BellRing, CheckCircle2, ChevronDown, Clipboard, Download, ExternalLink, KeyRound, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import {
@@ -30,13 +31,30 @@ export default function ExtensionPage({ session }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [pollError, setPollError] = useState("");
+  const refresh = useRef(null);
+  const checking = scanJobs.some(isPending);
 
   useEffect(() => {
     load();
     checkBridge();
-    const timer = window.setInterval(() => loadJobs(), 5000);
-    return () => window.clearInterval(timer);
+    return () => refresh.current?.abort();
   }, []);
+
+  useEffect(() => {
+    if (loading || !config) return;
+    const poll = () => {
+      if (!document.hidden && !refresh.current) void loadJobs();
+    };
+    const timer = window.setInterval(poll, checking ? 5000 : 60000);
+    document.addEventListener("visibilitychange", poll);
+    window.addEventListener("focus", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+      window.removeEventListener("focus", poll);
+    };
+  }, [checking, loading, Boolean(config)]);
 
   async function load() {
     setError("");
@@ -73,11 +91,28 @@ export default function ExtensionPage({ session }) {
   }
 
   async function loadJobs() {
+    refresh.current?.abort();
+    const controller = new AbortController();
+    refresh.current = controller;
+    const options = { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) };
     try {
-      const response = await fetch("/api/connector/jobs?limit=8", { cache: "no-store" });
-      const payload = await response.json().catch(() => ({}));
-      if (response.ok && payload.ok) setScanJobs(payload.jobs || []);
-    } catch {}
+      const response = await fetch("/api/connector/jobs?limit=8", options);
+      const payload = await response.json();
+      if (!response.ok || !payload.ok) throw new Error("Browser check unavailable");
+      if (controller.signal.aborted) return;
+      const jobs = payload.jobs || [];
+      setScanJobs(jobs);
+      if (!jobs.some(isPending) || !checking) {
+        const status = await fetch("/api/status", options).then(r => r.json());
+        if (!status.authenticated || status.databaseError || !Array.isArray(status.connectorStatus)) throw new Error("Status unavailable");
+        if (!controller.signal.aborted) setConfig(prev => prev && ({ ...prev, connectorStatus: status.connectorStatus }));
+      }
+      if (!controller.signal.aborted) setPollError("");
+    } catch {
+      if (!controller.signal.aborted) setPollError("Browser status may be out of date. Retrying automatically.");
+    } finally {
+      if (refresh.current === controller) refresh.current = null;
+    }
   }
 
   async function checkBridge() {
@@ -137,16 +172,13 @@ export default function ExtensionPage({ session }) {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not queue browser check.");
+      setScanJobs(prev => [payload.job, ...prev.filter(j => j.jobId !== payload.job.jobId)].slice(0, 8));
       if (versionAtLeast(bridge.version, "1.0.0")) {
-        try {
-          await requestExtensionMessage("run-scan-job", { jobId: payload.job.jobId }, 120000);
-        } catch {
-          // The durable job remains queued and will be claimed by the extension's
-          // background command poll even when the page bridge is unavailable.
-        }
+        // Wake the worker without blocking Stop. Its background poll can also claim this job.
+        void requestExtensionMessage("run-scan-job", { jobId: payload.job.jobId }, 120000).catch(() => {});
       }
-      await loadJobs();
-      setMessage("Browser check requested. It remains queued safely if Chrome is temporarily unavailable.");
+      setMessage("Browser check requested. Follow its progress below.");
+      void loadJobs();
     } catch (jobError) {
       setError(jobError.message || "Could not request a browser check.");
     } finally {
@@ -271,6 +303,12 @@ export default function ExtensionPage({ session }) {
   const appUrl = typeof window === "undefined" ? "https://video-growth.vercel.app" : window.location.origin;
   const connectorStatus = config?.connectorStatus || [];
   const activeStatus = connectorStatus.find((item) => item.active) || connectorStatus[0] || null;
+  const watchers = config?.resolvedWatcherTabs || [];
+  const receipts = coverageReceipts(connectorStatus);
+  const verified = watchers.filter(w => {
+    const id = w.channelId || w.url?.match(/channel\/([^/?#]+)/)?.[1];
+    return id && channelProof(receipts, w.label, id)?.committed;
+  }).length;
   const bridgeSupportsPairing = bridge.status === "ready" && versionAtLeast(bridge.version, "1.0.0");
   const usableToken = generatedToken?.token || "";
   const channels = form.CONNECTOR_CHANNELS || "Jotform, AI Agents Podcast, AI Agents";
@@ -342,10 +380,9 @@ export default function ExtensionPage({ session }) {
       <main className="workspace settings-grid extension-workspace">
         <section className="settings-panel full-width extension-hero-panel">
           <p className="eyebrow">Chrome extension</p>
-          <h2>Real finish signal setup</h2>
+          <h2>Studio connection</h2>
           <p className="muted">
-            The extension reads visible YouTube Studio and YouTube notification text from your logged-in Chrome profile.
-            It does not change YouTube. Keep this page for setup; keep the Detector page for daily work.
+            Read-only access to notifications in your signed-in Chrome profile.
           </p>
           <div className="extension-status-strip">
             <StatusTile
@@ -373,12 +410,14 @@ export default function ExtensionPage({ session }) {
 
         {loading ? <p className="settings-message full-width" role="status">Loading extension setup...</p> : null}
         {error ? <p className="form-error full-width" role="alert">{error}</p> : null}
+        {pollError ? <p className="warning-banner full-width" role="status">{pollError}</p> : null}
         {message ? <p className="form-success full-width" role="status">{message}</p> : null}
 
         {activeStatus?.active ? (
-          <section className="extension-daily-note full-width">
-            <CheckCircle2 size={19} />
-            <span><strong>Setup is active.</strong> Use Detector for daily scans. Return here only to add a channel, connect another browser, or troubleshoot.</span>
+          <section className={`extension-daily-note full-width${verified && verified === watchers.length ? "" : " incomplete"}`}>
+            {verified && verified === watchers.length ? <CheckCircle2 size={19} /> : <BellRing size={19} />}
+            <span><strong>{watchers.length ? verified + " of " + watchers.length + " channels verified." : "No channels configured."}</strong>{" "}
+              {verified && verified === watchers.length ? "Studio reads confirmed in the last three hours." : "Browser connected. Check the remaining channels before relying on their results."}</span>
             <a className="secondary-button compact-button" href="/">Open Detector</a>
           </section>
         ) : null}
@@ -406,12 +445,12 @@ export default function ExtensionPage({ session }) {
             <button type="button" className="primary-button" onClick={connectThisBrowser} disabled={busy || !bridgeSupportsPairing}>
               <KeyRound size={16} /> Connect this browser
             </button>
-            <button type="button" className="secondary-button" onClick={runConnectionCheck} disabled={busy || !deviceTokens.some((item) => item.active)}>
+            <button type="button" className="secondary-button" onClick={runConnectionCheck} disabled={busy || scanJobs.some(job => isPending(job) && job.requestedBy === session?.actorName) || !deviceTokens.some((item) => item.active)}>
               <BellRing size={16} /> Check watched channels
             </button>
           </div>
           <div className="extension-job-list">
-            {scanJobs.length ? scanJobs.slice(0, 4).map((job) => <ExtensionJob key={job.jobId} job={job} onCancel={cancelConnectionCheck} />) : <p className="muted">No browser checks requested yet.</p>}
+            {scanJobs.length ? scanJobs.slice(0, 4).map((job) => <ExtensionJob key={job.jobId} job={job} onCancel={job.requestedBy === session?.actorName ? cancelConnectionCheck : null} />) : <p className="muted">No browser checks requested yet.</p>}
           </div>
         </section>
 
@@ -585,7 +624,7 @@ export default function ExtensionPage({ session }) {
               />
               <span>
                 <strong>Recover missing YouTube notification surfaces</strong>
-                <small>Allow the extension to reuse or open YouTube only when a bell surface cannot be found.</small>
+                <small>Try open tabs first. Allow a missing Studio channel to open in the background if its bell cannot be read.</small>
               </span>
             </label>
             <label className="runtime-toggle-row">
@@ -681,9 +720,13 @@ function StatusTile({ label, value, tone }) {
   );
 }
 
+function isPending(job) {
+  return ["queued", "claimed", "running", "cancel_requested"].includes(job.status);
+}
+
 function ExtensionJob({ job, onCancel }) {
   const progress = job.progress || {};
-  const coverage = Array.isArray(progress.coverage) ? progress.coverage : Array.isArray(job.result?.coverage) ? job.result.coverage : [];
+  const coverage = Array.isArray(job.result?.coverage) ? job.result.coverage : Array.isArray(progress.coverage) ? progress.coverage : [];
   const tone = ["completed"].includes(job.status) ? "ok" : ["failed", "partial"].includes(job.status) ? "warn" : "active";
   const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
   return (
@@ -696,7 +739,7 @@ function ExtensionJob({ job, onCancel }) {
         {coverage.length ? <em>{coverage.map((item) => `${item.channel}: ${coverageLabel(item.status)}`).join(" · ")}</em> : null}
       </div>
       <span className="extension-job-time">{formatDateTime(job.updatedAt || job.requestedAt)}</span>
-      {["queued", "claimed", "running", "cancel_requested"].includes(job.status) ? (
+      {onCancel && isPending(job) ? (
         <button type="button" className="quiet-button compact-button" onClick={() => onCancel(job.jobId)} disabled={job.status === "cancel_requested"}>
           {job.status === "cancel_requested" ? "Stopping" : "Stop"}
         </button>
@@ -718,13 +761,14 @@ function jobTitle(status) {
 function coverageLabel(value) {
   if (value === "checked") return "checked";
   if (value === "wrong_account") return "wrong account";
-  if (value === "missing_tab") return "needs tab";
+  if (value === "missing_tab" || value === "missing") return "needs tab";
+  if (value === "partial") return "partial read";
   return "failed";
 }
 
 function scanJobScope(job) {
   const channels = Array.isArray(job.channels) && job.channels.length ? job.channels.join(", ") : "All configured channels";
-  return `${channels} · ${job.testType === "all" ? "all tests" : `${job.testType} tests`}`;
+  return `${channels} · ${["title","thumbnail"].includes(job.testType) ? `${job.testType} tests` : "all tests"}`;
 }
 
 function parseChannelNames(value) {
@@ -829,7 +873,8 @@ function sourceLabel(source) {
 }
 
 function connectorOpenStudioTabs(item) {
-  return Number(item?.payload?.openStudioTabs || 0);
+  if (!item?.active) return 0;
+  return Number(item.payload?.openStudioTabs ?? item.payload?.studioTabUrls?.length ?? 0);
 }
 
 function parseWatcherRows(value) {

@@ -16,6 +16,7 @@ export async function POST(request) {
       actorName: session.actorName
     });
     const headers = {
+      "Cache-Control": "private, no-store",
       "Content-Type": file.contentType,
       "Content-Disposition": contentDisposition(file.fileName),
       "Content-Length": String(file.buffer.length),

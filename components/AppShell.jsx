@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { Bell, ChevronDown, History, ListChecks, LogOut, Moon, Puzzle, Settings, SlidersHorizontal, Sun, Upload, Youtube } from "lucide-react";
+import { BellRing, BellOff, Bell, ChevronDown, History, ListChecks, LogOut, Moon, Puzzle, Settings, SlidersHorizontal, Sun, Upload, Youtube } from "lucide-react";
 
 const THEME_STORAGE_KEY = "youtube-ab-tests-theme";
 
@@ -21,19 +21,61 @@ export default function AppShell({ session, active, children }) {
     { href: "/settings", label: "Settings", key: "settings", icon: Settings }
   ];
   const ThemeIcon = theme === "dark" ? Sun : Moon;
+  const [permission, setPermission] = useState("default");
+  const [feedback, setFeedback] = useState("");
+  const [leaving, setLeaving] = useState(false);
+  const current = manageNav.find(item => item.key === active);
+  const AlertIcon = permission === "granted" ? BellRing : permission === "default" ? Bell : BellOff;
+  const alertTitle = permission === "granted" ? "Notification settings" :
+    permission === "default" ? "Enable browser notifications" : "Browser notifications blocked";
 
   useEffect(() => {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    const initial = saved === "light" || saved === "dark" ? saved : systemTheme();
-    applyTheme(initial);
-    setTheme(initial);
+    function dismiss(e) {
+      const menu = document.querySelector(".manage-nav[open]");
+      if (!menu) return;
+      if (e.type === "keydown" && e.key !== "Escape") return;
+      if (e.type === "keydown" || !menu.contains(e.target)) {
+        menu.open = false;
+        if (e.type === "keydown") menu.querySelector("summary")?.focus();
+      }
+    }
+    function syncPermission() {
+      setPermission(window.Notification?.permission || "unsupported");
+    }
+    syncPermission();
+    setTheme(document.documentElement.dataset.theme || "dark");
+    window.addEventListener("focus", syncPermission);
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      window.removeEventListener("focus", syncPermission);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
   }, []);
-
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(""), 5000);
+    return () => clearTimeout(timer);
+  }, [feedback]);
   function toggleTheme() {
     const next = theme === "dark" ? "light" : "dark";
-    window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    applyTheme(next);
+    try { window.localStorage.setItem(THEME_STORAGE_KEY, next); } catch {}
+    document.documentElement.dataset.theme = next;
     setTheme(next);
+  }
+  async function notifications() {
+    if (permission === "granted") {
+      window.location.assign("/notifications");
+      return;
+    }
+    try {
+      if (!window.Notification) return setFeedback("Browser notifications are unavailable.");
+      const state = permission === "denied" ? permission : await Notification.requestPermission();
+      setPermission(state);
+      setFeedback(state === "denied" ? "Notifications blocked. Allow them in the browser site settings." :
+        state === "granted" ? "Browser permission granted. Check your profile in Notifications." : "Notifications remain off.");
+    } catch { setFeedback("Could not enable browser notifications."); }
   }
 
   return (
@@ -43,16 +85,50 @@ export default function AppShell({ session, active, children }) {
           <Image
             className="brand-logo"
             src="/icon-192.png"
-            alt="YouTube A/B Tests"
+            alt=""
             width={58}
             height={58}
             priority
           />
           <div>
             <p className="eyebrow">YouTube A/B Tests</p>
-            <h1>Test Finish Detector</h1>
+            <h1>Test Finish Detector <span className="release-number">2.0</span></h1>
           </div>
         </div>
+        <nav className="nav-tabs primary-nav-tabs">
+          {primaryNav.map((item) => {
+            const Icon = item.icon;
+            return (
+              <Link
+                className={active === item.key ? "nav-tab active" : "nav-tab"}
+                href={item.href}
+                aria-current={active === item.key ? "page" : undefined}
+                key={item.key}
+              >
+                <Icon size={16} />
+                {item.label}
+              </Link>
+            );
+          })}
+          <details className={`manage-nav ${manageNav.some((item) => item.key === active) ? "active" : ""}`}>
+            <summary className="nav-tab">
+              <SlidersHorizontal size={16} />
+              {current?.label || "Manage"}
+              <ChevronDown size={14} />
+            </summary>
+            <div className="manage-nav-menu">
+              {manageNav.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <Link className={active === item.key ? "manage-nav-item active" : "manage-nav-item"} href={item.href} key={item.key}>
+                    <Icon size={16} />
+                    <span><strong>{item.label}</strong><small>{manageDescription(item.key)}</small></span>
+                  </Link>
+                );
+              })}
+            </div>
+          </details>
+        </nav>
         <div className="topbar-actions">
           <button
             className="icon-button"
@@ -64,20 +140,26 @@ export default function AppShell({ session, active, children }) {
           </button>
           <button
             className="icon-button"
-            title="Enable browser notifications"
-            onClick={() => {
-              if ("Notification" in window) Notification.requestPermission();
-            }}
+            title={alertTitle}
+            aria-label={alertTitle}
+            onClick={notifications}
           >
-            <Bell size={18} />
+            <AlertIcon size={18} />
           </button>
           <button
             className="icon-button"
             title="Switch reviewer"
-            aria-label="Switch reviewer"
+            aria-label="Switch reviewer" disabled={leaving}
             onClick={async () => {
-              await fetch("/api/access/logout", { method: "POST" }).catch(() => null);
-              window.location.href = "/login";
+              setLeaving(true);
+              try {
+                const response = await fetch("/api/access/logout", { method: "POST", signal: AbortSignal.timeout(10000) });
+                if (!response.ok) throw new Error();
+                window.location.replace("/login");
+              } catch {
+                setLeaving(false);
+                setFeedback("Sign out failed. You are still signed in.");
+              }
             }}
           >
             <LogOut size={18} />
@@ -85,39 +167,7 @@ export default function AppShell({ session, active, children }) {
           <span className="user-chip">{session?.actorName || "Reviewer"}</span>
         </div>
       </header>
-      <nav className="nav-tabs primary-nav-tabs">
-        {primaryNav.map((item) => {
-          const Icon = item.icon;
-          return (
-            <Link
-              className={active === item.key ? "nav-tab active" : "nav-tab"}
-              href={item.href}
-              key={item.key}
-            >
-              <Icon size={16} />
-              {item.label}
-            </Link>
-          );
-        })}
-        <details className={`manage-nav ${manageNav.some((item) => item.key === active) ? "active" : ""}`}>
-          <summary className="nav-tab">
-            <SlidersHorizontal size={16} />
-            Manage
-            <ChevronDown size={14} />
-          </summary>
-          <div className="manage-nav-menu">
-            {manageNav.map((item) => {
-              const Icon = item.icon;
-              return (
-                <Link className={active === item.key ? "manage-nav-item active" : "manage-nav-item"} href={item.href} key={item.key}>
-                  <Icon size={16} />
-                  <span><strong>{item.label}</strong><small>{manageDescription(item.key)}</small></span>
-                </Link>
-              );
-            })}
-          </div>
-        </details>
-      </nav>
+      {feedback && <div className="shell-feedback" role="status">{feedback}</div>}
       {children}
     </div>
   );
@@ -128,12 +178,4 @@ function manageDescription(key) {
   if (key === "extension") return "Studio detection";
   if (key === "notifications") return "Team alerts";
   return "Data sources and admin";
-}
-
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-}
-
-function systemTheme() {
-  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }

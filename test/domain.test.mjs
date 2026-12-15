@@ -7,6 +7,7 @@ import {
   inferWinner,
   makeTestRunId,
   parseDate,
+  parseWorkbookRecords,
   parseSheetRecords
 } from "../lib/domain.mjs";
 import { canonicalChannelName, compareChannels } from "../lib/channels.mjs";
@@ -38,6 +39,53 @@ test("parses dates and falls back safely", () => {
   assert.deepEqual(parseDate("July 23", "2026-07-28"), { date: "2026-07-23", present: true });
   assert.deepEqual(parseDate("December 15", "2026-01-10"), { date: "2025-12-15", present: true });
   assert.deepEqual(parseDate(""), { date: "", present: false });
+});
+
+function currentRow(start, finish, url = "https://youtu.be/BBBBBBBBBBB") {
+  return parseSheetRecords({
+    spreadsheetId: "W", sheetName: "Current", sourceKind: "title", today: "2026-12-14",
+    values: [
+      ["URL", "Start Date", "End Date", "Video URL", "Title A", "Title B"],
+      ["https://studio.youtube.com/video/AAAAAAAAAAA/edit", start, finish, url, "one", "two"]
+    ]
+  })[0];
+}
+
+test("day-first dates, year rollover and explicit dates preserve precision and raw data", () => {
+  const row = currentRow("14 Dec", "3 Jan");
+  assert.equal(row.startDate, "2026-12-14");
+  assert.equal(row.finishDate, "2027-01-03");
+  assert.equal(row.status, "running");
+  assert.equal(row.sourcePayload.row[1], "14 Dec");
+  assert.equal(row.sourcePayload.datePrecision.finish, "inferred_year");
+  assert.equal(currentRow("December 10", "January 3").overdueDays, 0);
+  assert.equal(currentRow("14 December 2025", "January 3").finishDate, "2026-01-03");
+  assert.equal(currentRow("14/12", "1/3").finishDate, "2027-01-03");
+  assert.equal(parseDate("31 Feb", "2026-12-14").date, "");
+  assert.equal(parseDate("12 Foo", "2026-12-14").date, "");
+  const reversed = currentRow("2026-12-14", "2026-01-03");
+  assert.equal(reversed.finishDate, "");
+  assert.equal(reversed.status, "missing_data");
+  assert.ok(reversed.troubles.some((item) => item.code === "finish_before_start"));
+});
+
+test("prefer designated links and never build a Studio URL for an ambiguous reference", () => {
+  const row = currentRow("14 Dec", "");
+  assert.equal(row.videoId, "BBBBBBBBBBB");
+  assert.equal(row.studioUrl, "https://studio.youtube.com/video/BBBBBBBBBBB/edit");
+  assert.ok(row.troubles.some((item) => item.code === "conflicting_video_ids"));
+  for (const url of ["", "https://youtu.be/BBBBBBBBBBB https://youtu.be/CCCCCCCCCCC"]) {
+    const ambiguous = currentRow("14 Dec", "", url);
+    assert.equal(ambiguous.videoId, "");
+    assert.equal(ambiguous.studioUrl, "");
+    assert.equal(ambiguous.status, "missing_data");
+  }
+});
+
+test("unverified or failed tabs cannot contribute rows even with cached values", () => {
+  const values = [["Title A", "Title B", "Video URL"], ["one", "two", "https://youtu.be/BBBBBBBBBBB"]];
+  const sheets = [{ readStatus: "failed", values }, { identityVerified: false, values }, { skippedByPolicy: true, values }];
+  assert.deepEqual(parseWorkbookRecords({ spreadsheetId: "W", sourceKind: "title", sheets }), []);
 });
 
 test("parses Date objects as local calendar dates without UTC drift", () => {

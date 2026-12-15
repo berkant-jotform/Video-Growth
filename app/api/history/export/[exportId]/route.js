@@ -12,6 +12,7 @@ export async function GET(_request, { params }) {
     return new Response(file.stream, {
       status: 200,
       headers: {
+        "Cache-Control": "private, no-store",
         "Content-Type": file.contentType,
         "Content-Disposition": `attachment; filename="${safeName(file.record.fileName)}"`
       }

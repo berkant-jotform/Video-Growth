@@ -1,113 +1,104 @@
-const SYNC_FIELDS = ["appUrl", "actorName"];
-const DEFAULTS = {
-  appUrl: "https://video-growth.vercel.app",
-  connectorToken: "",
-  actorName: ""
-};
+const $ = id => document.getElementById(id);
+const dashboard = "https://video-growth.vercel.app";
+const fields = ["appUrl", "connectorToken", "actorName"];
+let saved;
+let busy = false;
 
-document.addEventListener("DOMContentLoaded", async () => {
-  document.getElementById("versionBadge").textContent = `v${chrome.runtime.getManifest().version}`;
-  const [sync, local, legacy] = await Promise.all([
-    chrome.storage.sync.get(SYNC_FIELDS),
-    chrome.storage.local.get(["connectorToken"]),
-    chrome.storage.sync.get(["connectorToken"])
-  ]);
-  const connectorToken = local.connectorToken || legacy.connectorToken || "";
-  if (connectorToken && !local.connectorToken) {
-    await chrome.storage.local.set({ connectorToken });
-    await chrome.storage.sync.remove("connectorToken");
-  }
-  const settings = { ...DEFAULTS, ...sync, connectorToken };
-  for (const field of [...SYNC_FIELDS, "connectorToken"]) {
-    document.getElementById(field).value = settings[field] || "";
-  }
-  document.getElementById("save").addEventListener("click", saveAndCheck);
-  document.getElementById("heartbeat").addEventListener("click", heartbeat);
-  document.getElementById("toggleToken").addEventListener("click", toggleTokenVisibility);
-  updateWebSetupLink(settings.appUrl);
-});
-
-async function save() {
-  const updates = Object.fromEntries(
-    [...SYNC_FIELDS, "connectorToken"].map((field) => [field, document.getElementById(field).value.trim()])
-  );
-  validateSettings(updates);
-  if (!updates.connectorId) {
-    const current = await chrome.storage.sync.get("connectorId");
-    updates.connectorId = current.connectorId || crypto.randomUUID();
-  }
-  await chrome.storage.sync.set({
-    ...Object.fromEntries(SYNC_FIELDS.map((field) => [field, updates[field]])),
-    connectorId: updates.connectorId
-  });
-  await chrome.storage.local.set({ connectorToken: updates.connectorToken });
-  updateWebSetupLink(updates.appUrl);
-  setStatus("Saved. Checking the dashboard connection...");
-  return updates;
+function values() {
+  return Object.fromEntries(fields.map(key => [key, $(key).value.trim()]));
 }
 
-function validateSettings(settings) {
-  let url;
+function origin(value) {
   try {
-    url = new URL(settings.appUrl);
-  } catch {
-    throw new Error("Enter a valid cloud app URL.");
-  }
-  const local = ["127.0.0.1", "localhost"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
-    throw new Error("Use an HTTPS app URL, or localhost for development.");
-  }
-  if (!local && url.hostname !== "video-growth.vercel.app") {
-    throw new Error("Use https://video-growth.vercel.app so the dashboard bridge has permission to connect.");
-  }
-  if (settings.connectorToken.length < 16) {
-    throw new Error("Paste the browser connection token from the website Extension page.");
-  }
-  if (!settings.actorName) {
-    throw new Error("Enter your initials or reviewer name.");
-  }
+    const url = new URL(value);
+    if ([dashboard, "http://127.0.0.1:8770"].includes(url.origin) && !url.username && !url.password &&
+        !url.search && !url.hash && url.pathname === "/") return url.origin;
+  } catch {}
+  return "";
 }
 
-async function saveAndCheck() {
+function report(text, tone = "") {
+  $("status").textContent = text;
+  $("status").className = tone;
+}
+
+function update() {
+  const current = values();
+  const dirty = fields.some(key => saved?.[key] !== current[key]);
+  for (const key of fields) $(key).disabled = busy;
+  $("save").disabled = busy || !saved;
+  $("heartbeat").disabled = busy || dirty || !current.connectorToken || !current.actorName || !origin(current.appUrl);
+  $("toggleToken").disabled = busy;
+  $("openWebSetup").href = (origin(current.appUrl) || dashboard) + "/extension";
+  return dirty;
+}
+
+function showToken(visible) {
+  $("connectorToken").type = visible ? "text" : "password";
+  $("toggleToken").title = visible ? "Hide token" : "Show token";
+  $("toggleToken").setAttribute("aria-label", $("toggleToken").title);
+}
+
+async function check(save) {
+  if (busy || !saved) return;
+  const data = values();
+  const url = origin(data.appUrl);
+  const invalid = !url ? ["appUrl", "Use " + dashboard + " or http://127.0.0.1:8770."] :
+    data.connectorToken.length < 16 ? ["connectorToken", "Enter a valid browser token from the dashboard."] :
+    !data.actorName ? ["actorName", "Enter a reviewer name or initials."] : null;
+  if (invalid) {
+    report(invalid[1], "warn");
+    $(invalid[0]).focus();
+    return;
+  }
+  busy = true;
+  showToken(false);
+  update();
+  report("Checking dashboard connection...");
   try {
-    await save();
+    if (save) {
+      const current = await chrome.storage.sync.get("connectorId");
+      await chrome.storage.sync.set({ appUrl: url, actorName: data.actorName, connectorId: current.connectorId || crypto.randomUUID() });
+      await chrome.storage.local.set({ connectorToken: data.connectorToken });
+      $("appUrl").value = url;
+      saved = values();
+    }
     const response = await chrome.runtime.sendMessage({ type: "send-heartbeat" });
-    setStatus(response?.ok ? "Connected. Open the extension popup to start watching." : response?.error || "Connection check failed.");
+    if (!response?.ok) throw new Error(response?.error || "Connection failed.");
+    report(save ? "Settings saved. Dashboard connected." : "Dashboard connection successful.", "ok");
   } catch (error) {
-    setStatus(error.message || "Could not save extension settings.");
+    report(error.message || "Could not check the connection.", "warn");
+  } finally {
+    busy = false;
+    update();
   }
 }
 
-async function heartbeat() {
+async function init() {
+  $("versionBadge").textContent = "v" + chrome.runtime.getManifest().version;
+  $("settings").onsubmit = event => { event.preventDefault(); check(true); };
+  $("heartbeat").onclick = () => check(false);
+  $("toggleToken").onclick = () => showToken($("connectorToken").type === "password");
+  $("settings").oninput = () => report(update() ? "Unsaved changes" : "");
+  busy = true;
+  update();
   try {
-    await save();
-    const response = await chrome.runtime.sendMessage({ type: "send-heartbeat" });
-    setStatus(response?.ok ? "Connected. Dashboard check succeeded." : response?.error || "Connection check failed.");
+    const [sync, local] = await Promise.all([chrome.storage.sync.get(fields), chrome.storage.local.get("connectorToken")]);
+    if (sync.connectorToken) {
+      if (!local.connectorToken) await chrome.storage.local.set({ connectorToken: sync.connectorToken });
+      await chrome.storage.sync.remove("connectorToken");
+    }
+    $("appUrl").value = sync.appUrl || dashboard;
+    $("actorName").value = sync.actorName || "";
+    $("connectorToken").value = local.connectorToken || sync.connectorToken || "";
+    saved = values();
+    report(saved.connectorToken ? "Connection not tested yet" : "Not connected");
   } catch (error) {
-    setStatus(error.message || "Connection check failed.");
+    report(error.message || "Unable to read settings.", "warn");
+  } finally {
+    busy = false;
+    update();
   }
 }
 
-function setStatus(text) {
-  const element = document.getElementById("status");
-  element.textContent = text;
-  const normalized = String(text || "").toLowerCase();
-  element.className = `status ${normalized.includes("connected") || normalized.includes("succeeded") ? "success" : normalized.includes("failed") || normalized.includes("could not") || normalized.includes("enter ") || normalized.includes("paste ") ? "error" : ""}`;
-}
-
-function toggleTokenVisibility() {
-  const input = document.getElementById("connectorToken");
-  const button = document.getElementById("toggleToken");
-  const showing = input.type === "text";
-  input.type = showing ? "password" : "text";
-  button.textContent = showing ? "Show" : "Hide";
-}
-
-function updateWebSetupLink(appUrl) {
-  const link = document.getElementById("openWebSetup");
-  try {
-    link.href = `${new URL(appUrl || DEFAULTS.appUrl).origin}/extension`;
-  } catch {
-    link.href = `${DEFAULTS.appUrl}/extension`;
-  }
-}
+init();

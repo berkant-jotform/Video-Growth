@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Download, ExternalLink, Pencil, Search, Users, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle2, Download, ExternalLink, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { REVIEW_OUTCOMES, reviewActionLabel, reviewOutcomeValue } from "@/lib/review-outcomes.mjs";
 import HistoryExportDrawer from "@/components/HistoryExportDrawer.jsx";
@@ -20,8 +20,15 @@ export default function HistoryPage({ session }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [correcting, setCorrecting] = useState("");
-  const [correction, setCorrection] = useState("A");
+  const [correction, setCorrection] = useState("");
+  const [retestChecked, setRetestChecked] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [statusError, setStatusError] = useState(false);
+  const loadSequence = useRef(0);
+  const correctionTrigger = useRef(null);
   const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const pending = useRef(false);
   const [exportStatus, setExportStatus] = useState({ enabled: false, recent: [] });
   const [exportOpen, setExportOpen] = useState(false);
 
@@ -34,35 +41,51 @@ export default function HistoryPage({ session }) {
   }, []);
 
   useEffect(() => {
-    fetch("/api/history/export/status", { cache: "no-store" })
-      .then((response) => response.json())
-      .then((payload) => {
-        if (payload.ok) setExportStatus(payload);
-      })
-      .catch(() => {});
+    const controller = new AbortController();
+    loadExportStatus(controller.signal);
+    return () => controller.abort();
   }, []);
 
+  async function loadExportStatus(signal) {
+    setStatusError(false);
+    try {
+      const response = await fetch("/api/history/export/status", { cache: "no-store", signal });
+      const payload = await response.json();
+      if (!response.ok || !payload.ok) throw new Error();
+      if (!signal?.aborted) setExportStatus(payload);
+    } catch {
+      if (!signal?.aborted) setStatusError(true);
+    }
+  }
+
   async function load(signal) {
-    setError("");
+    const sequence = ++loadSequence.current;
+    const current = () => !signal?.aborted && sequence === loadSequence.current;
+    setLoadError("");
     setLoading(true);
     try {
       const response = await fetch("/api/history", { signal, cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "History failed.");
-      setItems(payload.items || []);
+      if (!response.ok || !payload.ok || !Array.isArray(payload.items)) {
+        throw new Error(payload.error || "History unavailable.");
+      }
+      if (current()) setItems(payload.items.map((item) => ({
+        ...item, testType: ["title", "thumbnail"].includes(item.testType) ? item.testType : "unknown"
+      })));
     } catch (requestError) {
-      if (requestError.name !== "AbortError") setError(requestError.message || "Could not load history.");
+      if (current()) setLoadError(requestError.message || "Could not load history.");
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (current()) setLoading(false);
     }
   }
 
+  const filters = useMemo(() => ({ search, channel, action, testType }), [search, channel, action, testType]);
   const filterOptions = useMemo(() => historyFilterOptions(items), [items]);
   const channels = filterOptions.channels;
   const actions = filterOptions.actions;
   const filtered = useMemo(
-    () => filterHistoryItems(items, { search, channel, action, testType }),
-    [items, search, channel, action, testType]
+    () => filterHistoryItems(items, filters),
+    [items, filters]
   );
   const reviewerCount = useMemo(
     () => new Set(items.map((item) => item.action?.actorName).filter(Boolean)).size,
@@ -75,6 +98,27 @@ export default function HistoryPage({ session }) {
     testType !== "all"
   ].filter(Boolean).length;
 
+  useEffect(() => {
+    if (correcting && !filtered.some((item) => item.action.actionId === correcting && canEdit(item))) {
+      setCorrecting("");
+    }
+  }, [correcting, filtered]);
+
+  function startCorrection(item, trigger) {
+    correctionTrigger.current = trigger;
+    setError("");
+    setNotice("");
+    setRetestChecked(false);
+    setCorrecting(item.action.actionId);
+    setCorrection(reviewOutcomeValue(item.action.action, item.action.note));
+  }
+
+  function cancelCorrection() {
+    if (pending.current) return;
+    setCorrecting("");
+    correctionTrigger.current?.focus();
+  }
+
   function clearFilters() {
     setSearch("");
     setChannel("all");
@@ -83,8 +127,13 @@ export default function HistoryPage({ session }) {
   }
 
   async function saveCorrection(item) {
+    if (pending.current || loading || loadError || !canEdit(item) ||
+        correcting !== item.action.actionId || !changedOutcome(item, correction) ||
+        (item.possibleRetest && !retestChecked)) return;
+    pending.current = true;
     setSaving(true);
     setError("");
+    setNotice("");
     try {
       const response = await fetch("/api/actions/complete", {
         method: "POST",
@@ -92,18 +141,28 @@ export default function HistoryPage({ session }) {
         body: JSON.stringify({
           testRunId: item.testRunId,
           action: correction,
-          retestConfirmed: true,
+          operationId: crypto.randomUUID(),
+          expectedActionId: item.action.actionId,
+          retestConfirmed: Boolean(item.possibleRetest && retestChecked),
           replacePrevious: true,
           note: `Corrected from History. Previous action: ${item.action?.action || "unknown"}`
         })
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not save correction.");
+      if (!response.ok || !payload.ok) {
+        throw new Error(response.status === 409
+          ? "This decision changed. Check the latest entry before correcting it."
+          : payload.error || "Correction could not be verified. Check the latest entry.");
+      }
+      setNotice(payload.conflict ? "The decision still conflicts with the recorded result."
+        : payload.duplicate ? "This decision was already recorded." : "Correction saved.");
+    } catch (saveError) {
+      setError(saveError instanceof TypeError ? "Save status unknown. Check the latest decision before retrying."
+        : saveError.message || "Could not save correction.");
+    } finally {
       setCorrecting("");
       await load();
-    } catch (saveError) {
-      setError(saveError.message || "Could not save correction.");
-    } finally {
+      pending.current = false;
       setSaving(false);
     }
   }
@@ -115,7 +174,6 @@ export default function HistoryPage({ session }) {
           <div>
             <p className="eyebrow">Shared team record</p>
             <h2>Completed actions</h2>
-            <p className="muted">Every decision made in the detector, with the reviewer and Studio link preserved.</p>
           </div>
           <div className="history-intro-actions">
             <div className="history-summary" aria-label="History summary">
@@ -123,12 +181,17 @@ export default function HistoryPage({ session }) {
               <span><strong>{reviewerCount}</strong> reviewers</span>
               <span><strong>{channels.length}</strong> channels</span>
             </div>
+            {statusError ? (
+              <button type="button" className="quiet-button compact-button" onClick={() => loadExportStatus()}>
+                <RefreshCw size={15} /> Retry export status
+              </button>
+            ) : null}
             {exportStatus.enabled ? (
               <button
                 className="primary-button history-export-button"
                 type="button"
                 onClick={() => setExportOpen(true)}
-                disabled={loading}
+                disabled={loading || saving || Boolean(loadError) || Boolean(correcting)}
                 title="Export tests and analysis data"
               >
                 <Download size={17} />
@@ -138,12 +201,12 @@ export default function HistoryPage({ session }) {
           </div>
         </section>
 
-        <section className="history-toolbar" id="history-filters" aria-label="History filters">
+        <fieldset className="history-toolbar" id="history-filters" aria-label="History filters" disabled={saving}>
           <label className="history-search-field">
             <span>Search</span>
             <span className="search-box history-search">
               <Search size={16} />
-              <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search video, ID, reviewer" />
+              <input type="search" maxLength={160} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search video, ID, reviewer" />
             </span>
           </label>
           <label>
@@ -157,14 +220,14 @@ export default function HistoryPage({ session }) {
             <span>Outcome</span>
             <select value={action} onChange={(event) => setAction(event.target.value)}>
               <option value="all">All outcomes</option>
-              {actions.map((value) => <option key={value} value={value}>{labelAction(value)}</option>)}
+              {actions.map((value) => <option key={value} value={value}>{value === "NO_CLEAR" ? "No clear winner (all reasons)" : labelAction(value)}</option>)}
             </select>
           </label>
           <div className="filter-control history-type-control">
             <span className="toolbar-field-label">Test type</span>
             <div className="segmented history-type-filter" role="group" aria-label="Test type">
-              {[["all", "All"], ["title", "Title"], ["thumbnail", "Thumbnail"]].map(([value, label]) => (
-                <button type="button" className={testType === value ? "active" : ""} key={value} onClick={() => setTestType(value)}>{label}</button>
+              {[["all", "All"], ["title", "Title"], ["thumbnail", "Thumbnail"], ["unknown", "Unknown"]].map(([value, label]) => (
+                <button type="button" aria-pressed={testType === value} className={testType === value ? "active" : ""} key={value} onClick={() => setTestType(value)}>{label}</button>
               ))}
             </div>
           </div>
@@ -175,55 +238,90 @@ export default function HistoryPage({ session }) {
                 <X size={14} />
                 Reset {activeFilterCount} filter{activeFilterCount === 1 ? "" : "s"}
               </button>
-            ) : <em>Showing the complete team record</em>}
+            ) : <em>{loading ? "Refreshing" : loadError ? "History unavailable" : "All decisions, including undone actions"}</em>}
           </div>
-        </section>
+        </fieldset>
 
-        {error ? <div className="error-banner">{error}</div> : null}
-        <section className="history-list">
+        {notice ? <p className="history-notice" role="status">{notice}</p> : null}
+        {error ? <div className="error-banner" role="alert">{error}</div> : null}
+        {loadError ? (
+          <div className="error-banner" role="alert">
+            {loadError} {items.length ? "Displayed actions may be outdated." : ""}
+            <button type="button" className="secondary-button compact-button" onClick={() => load()}>
+              <RefreshCw size={15} /> Retry
+            </button>
+          </div>
+        ) : null}
+        <section className="history-list" aria-busy={loading}>
           {filtered.map((item) => (
             <article className={`history-item ${item.action.undoneAt ? "undone" : ""}`} key={`${item.action.actionId}-${item.testRunId}`}>
               <div className="history-item-main">
                 <div className="history-item-meta">
-                  <span className={`type-pill ${item.testType || "title"}`}>{titleCase(item.testType || "test")}</span>
+                  <span className={`type-pill ${item.testType || "unknown"}`}>{titleCase(item.testType || "unknown")}</span>
                   <span>{displayHistoryChannel(item.channel)}</span>
+                  {item.evidenceDisputed ? <strong>Conflicting results</strong> : null}
+                  {item.unregistered ? <span>Studio notification: no unique match</span> : null}
                 </div>
-                <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId}</h3>
+                <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId || "Untitled test"}</h3>
                 <p>{item.videoId || "Video ID unavailable"}</p>
               </div>
               <div className="history-action">
                 <span className={`history-outcome ${actionTone(item.action.action)}`}>
-                  <CheckCircle2 size={15} />
+                  {item.action.undoneAt ? <Undo2 size={15} /> : <CheckCircle2 size={15} />}
                   {item.action.undoneAt ? `Undone: ${labelAction(item.action.action, item.action.note)}` : labelAction(item.action.action, item.action.note)}
                 </span>
-                <strong>{item.action.actorName || "Reviewer"}</strong>
-                <time>{formatDateTime(item.action.createdAt)}</time>
-                {!item.action.undoneAt ? (
-                  <button className="quiet-button compact-button" type="button" onClick={() => { setCorrecting(item.action.actionId); setCorrection(reviewOutcomeValue(item.action.action, item.action.note) || "A"); }}>
+                <div className="history-reviewer">
+                  <strong>{item.action.actorName || "Reviewer"}</strong>
+                  <time dateTime={item.action.createdAt}>{formatDateTime(item.action.createdAt)}</time>
+                </div>
+                {canEdit(item) ? (
+                  <button className="quiet-button compact-button" type="button"
+                    aria-expanded={correcting === item.action.actionId}
+                    disabled={loading || saving || Boolean(loadError)}
+                    onClick={(event) => correcting === item.action.actionId
+                      ? cancelCorrection() : startCorrection(item, event.currentTarget)}>
                     <Pencil size={14} /> Correct
                   </button>
-                ) : <small>Undone by {item.action.undoneBy || "reviewer"}</small>}
-                {item.studioUrl ? (
-                  <a className="secondary-button compact-button" href={item.studioUrl} target="_blank" rel="noreferrer">
+                ) : <small>{item.action.undoneAt ? `Undone by ${item.action.undoneBy || "reviewer"}`
+                  : item.currentActionId && item.currentActionId !== item.action.actionId ? "Earlier decision" : "Read-only"}</small>}
+                {item.videoId || item.unregistered ? (
+                  <a className="secondary-button compact-button" href={studioVideoLink(item.videoId)} target="_blank" rel="noreferrer">
                     <ExternalLink size={15} /> Open Studio
                   </a>
                 ) : null}
               </div>
-              {correcting === item.action.actionId ? (
-                <div className="history-correction">
-                  <strong>Record the corrected outcome</strong>
-                  <select value={correction} onChange={(event) => setCorrection(event.target.value)}>
-                    {REVIEW_OUTCOMES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-                    <option value="NO_CLEAR">Not enough views / No clear (legacy)</option>
-                  </select>
-                  <button className="primary-button compact-button" type="button" onClick={() => saveCorrection(item)} disabled={saving}>{saving ? "Saving..." : "Save correction"}</button>
-                  <button className="icon-button" type="button" onClick={() => setCorrecting("")} title="Cancel correction"><X size={16} /></button>
-                </div>
+              {correcting === item.action.actionId && canEdit(item) ? (
+                <form className="history-correction" onSubmit={(event) => {
+                  event.preventDefault();
+                  saveCorrection(item);
+                }} onKeyDown={(event) => { if (event.key === "Escape") cancelCorrection(); }}>
+                  <label>
+                    Corrected outcome
+                    <select autoFocus value={correction} disabled={saving} onChange={(event) => setCorrection(event.target.value)}>
+                      {REVIEW_OUTCOMES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+                      <option value="NO_CLEAR">No clear winner (legacy)</option>
+                      <option value="SKIP">Skip (legacy)</option>
+                    </select>
+                  </label>
+                  {item.possibleRetest ? (
+                    <label className="history-retest">
+                      <input type="checkbox" checked={retestChecked} disabled={saving}
+                        onChange={(event) => setRetestChecked(event.target.checked)} />
+                      I verified this retest in Studio
+                    </label>
+                  ) : null}
+                  <button className="primary-button compact-button" type="submit"
+                    disabled={saving || !changedOutcome(item, correction) || (item.possibleRetest && !retestChecked)}>
+                    {saving ? "Saving..." : "Save correction"}
+                  </button>
+                  <button className="icon-button" type="button" disabled={saving} onClick={cancelCorrection}
+                    aria-label="Cancel correction" title="Cancel correction"><X size={16} /></button>
+                </form>
               ) : null}
             </article>
           ))}
           {loading ? <div className="empty-state">Loading completed actions...</div> : null}
-          {!loading && !filtered.length ? (
+          {!loading && !loadError && !filtered.length ? (
             <div className="empty-state">
               <Users size={22} />
               <strong>No actions match these filters</strong>
@@ -235,32 +333,41 @@ export default function HistoryPage({ session }) {
       {exportOpen ? (
         <HistoryExportDrawer
           actorName={session?.actorName || "Reviewer"}
-          inheritedFilters={{ search, channel, action, testType }}
+          inheritedFilters={filters}
           recent={exportStatus.recent || []}
           onClose={() => setExportOpen(false)}
           onRecentChange={(recent) =>
             setExportStatus((current) => ({ ...current, recent }))
           }
-          onRerunFilters={(filters = {}) => {
-            setSearch(filters.search || "");
-            setChannel(filters.channel || "all");
-            setAction(filters.action || "all");
-            setTestType(filters.testType || "all");
-          }}
           onChangeScope={() => {
             setExportOpen(false);
             requestAnimationFrame(() =>
               document.getElementById("history-filters")?.scrollIntoView({
-                behavior: "smooth",
+                behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
                 block: "start"
               })
             );
           }}
-          onWidenScope={clearFilters}
         />
       ) : null}
     </AppShell>
   );
+}
+
+function studioVideoLink(videoId) {
+  return /^[A-Za-z0-9_-]{11}$/.test(videoId || "")
+    ? `https://studio.youtube.com/video/${videoId}/edit`
+    : "https://studio.youtube.com";
+}
+
+function canEdit(item) {
+  return Boolean(item.canCorrect && item.testRunId && item.action?.actionId && !item.action.undoneAt &&
+    item.currentActionId === item.action.actionId);
+}
+
+function changedOutcome(item, value) {
+  return value !== reviewOutcomeValue(item.action.action, item.action.note) &&
+    (REVIEW_OUTCOMES.some(([key]) => key === value) || ["NO_CLEAR", "SKIP"].includes(value));
 }
 
 function labelAction(action, note) {

@@ -1,6 +1,5 @@
 import { requireConnector } from "@/lib/connector-auth.js";
-import { json, errorJson } from "@/lib/http.js";
-import { getAppConfig } from "@/lib/config.js";
+import { badRequest, json, errorJson } from "@/lib/http.js";
 import { recordConnectorEvents, recordDiagnosticLog } from "@/lib/repository.js";
 import { expandConnectorEventInputs } from "@/lib/finish-events.mjs";
 
@@ -11,22 +10,28 @@ export async function POST(request) {
   const started = Date.now();
   try {
     const connectorConfig = await requireConnector(request);
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") throw badRequest("Invalid event batch.");
+    if (body.testTypeScope && !["title", "thumbnail", "all"].includes(body.testTypeScope)) throw badRequest("Invalid event type scope.");
+    if (body.channelScope != null && (!Array.isArray(body.channelScope) ||
+        body.channelScope.some(c => typeof c !== "string" || !c.trim()))) throw badRequest("Invalid event channel scope.");
     const connectorId = connectorConfig.connectorDevice?.connectorId || body.connectorId || "";
     const rawEvents = Array.isArray(body.events) ? body.events : body.event ? [body.event] : [];
-    const events = expandConnectorEventInputs(rawEvents);
+    if (rawEvents.some(event => !event || typeof event !== "object" || Array.isArray(event))) throw badRequest("Invalid connector event.");
+    // Preserve transport order even when one DOM node contains multiple messages.
+    const groups = rawEvents.map(input => expandConnectorEventInputs([input]));
+    const events = groups.flat();
     if (!events.length) {
       const error = new Error("No connector events were provided.");
       error.status = 400;
       throw error;
     }
-    const config = await getAppConfig();
     const results = await recordConnectorEvents({
       events,
       actorName: body.actorName || body.reviewerInitials || "",
       connectorId,
       source: body.source || "studio_bell",
-      youtubeApiKey: config.youtubeApiKey,
+      youtubeApiKey: connectorConfig.youtubeApiKey,
       channelScope: body.channelScope || [],
       testTypeScope: body.testTypeScope || "all"
     });
@@ -53,6 +58,21 @@ export async function POST(request) {
           rawText: String(event.rawText || "").slice(0, 240)
         }))
       }
+    }).catch(() => {}); // An unavailable diagnostic sink must not undo delivery acknowledgements.
+    let offset = 0;
+    const acknowledgements = groups.map(group => {
+      const replies = results.slice(offset, offset += group.length);
+      if (results.length !== events.length || !replies.length || replies.some(r =>
+        !["matched", "unmatched", "duplicate", "ignored"].includes(r?.processingStatus) ||
+        (r.processingStatus !== "ignored" && !r.eventId))) {
+        return { processingStatus: "deferred" };
+      }
+      // The worker caches a whole DOM node on success. Keep a scoped-out
+      // sibling eligible for a later, wider capture without resending forever.
+      return replies.find(r => r.processingStatus === "ignored" && r.matchedConfidence === "out_of_selected_scope") ||
+        replies.find(r => r.processingStatus === "matched") ||
+        replies.find(r => r.processingStatus === "unmatched") ||
+        replies.find(r => r.processingStatus === "duplicate") || replies[0];
     });
     return json({
       ok: true,
@@ -62,15 +82,15 @@ export async function POST(request) {
       unmatched: results.filter((item) => item.processingStatus === "unmatched").length,
       ignored: results.filter((item) => item.processingStatus === "ignored").length,
       youtubeResolved: results.filter((item) => item.youtubeResolved).length,
-      results
+      results: acknowledgements
     });
   } catch (error) {
-    await recordDiagnosticLog({
+    if (error.status !== 401) await recordDiagnosticLog({
       category: "connector_events",
       severity: "error",
       message: "Connector events failed",
       context: { error: error.message }
-    });
+    }).catch(() => {});
     return errorJson(error);
   }
 }

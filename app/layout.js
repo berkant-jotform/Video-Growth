@@ -1,4 +1,8 @@
 import "./globals.css";
+import "./detector.css";
+import "./review-session.css";
+import "./history-workspace.css";
+import "./workspace.css";
 
 export const metadata = {
   title: "YouTube A/B Tests",
@@ -32,9 +36,9 @@ export default function RootLayout({ children }) {
                   var saved = localStorage.getItem("youtube-ab-tests-theme");
                   var theme = saved === "light" || saved === "dark"
                     ? saved
-                    : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+                    : "dark";
                   document.documentElement.dataset.theme = theme;
-                } catch (error) {}
+                } catch (error) { document.documentElement.dataset.theme = "dark"; }
               })();
             `
           }}

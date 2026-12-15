@@ -1,6 +1,6 @@
 import { getAppConfig, publicConfig, saveAppConfig } from "@/lib/config.js";
 import { errorJson, json } from "@/lib/http.js";
-import { requireSession } from "@/lib/auth.js";
+import { requireAdmin } from "@/lib/auth.js";
 import { applySourceTabModes, getConnectorStatus, listKnownYouTubeChannels } from "@/lib/repository.js";
 import { databaseConfigured } from "@/lib/db.js";
 import { hasActiveConnectorDeviceTokens } from "@/lib/connector-tokens.js";
@@ -11,7 +11,7 @@ export const runtime = "nodejs";
 
 export async function GET() {
   try {
-    await requireSession();
+    await requireAdmin();
     const [config, connectorStatus, deviceTokensConfigured, knownChannels] = await Promise.all([
       getAppConfig(),
       databaseConfigured() ? getConnectorStatus() : [],
@@ -26,7 +26,7 @@ export async function GET() {
 
 export async function POST(request) {
   try {
-    await requireSession();
+    await requireAdmin();
     const body = await request.json();
     const previousConfig = await getAppConfig();
     const saved = await saveAppConfig(body);

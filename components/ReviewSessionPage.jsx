@@ -1,89 +1,130 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, ChevronLeft, ChevronRight, ExternalLink, Image as ImageIcon, ListChecks, RotateCcw, Type } from "lucide-react";
+import { studioDestination } from "@/lib/studio-url.mjs";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, RefreshCw, RotateCcw, Undo2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
-import { buildReviewQueue } from "@/lib/review-session.mjs";
+import {
+  buildReviewQueue, formatReviewShare, initialReviewChannel, reviewChannel, reviewCursor,
+  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewTiming, reviewVariants
+} from "@/lib/review-session.mjs";
 import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
-import { highestShareDescription, resultDisplayLabel } from "@/lib/result-semantics.mjs";
 
 const REVIEW_CHANNEL_KEY = "youtube-ab-review-channel";
 const REVIEW_TYPE_KEY = "youtube-ab-review-type";
+const TYPES = ["all", "title", "thumbnail", "unknown"];
+const OTHER_OUTCOMES = REVIEW_OUTCOMES.filter(([value]) => !["A", "B", "C"].includes(value));
 
 export default function ReviewSessionPage({ session }) {
   const [runs, setRuns] = useState([]);
   const [channel, setChannel] = useState("all");
   const [testType, setTestType] = useState("all");
   const [skipped, setSkipped] = useState([]);
-  const [handled, setHandled] = useState(0);
-  const [index, setIndex] = useState(0);
+  const [handledRuns, setHandledRuns] = useState([]);
+  const [selected, setSelected] = useState("");
+  const [choice, setChoice] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState("");
   const [error, setError] = useState("");
   const [undoAction, setUndoAction] = useState(null);
   const [openedStudioRun, setOpenedStudioRun] = useState("");
-
-  useEffect(() => { load(); }, []);
+  const [retestRun, setRetestRun] = useState("");
+  const [notice, setNotice] = useState("");
+  const [fresh, setFresh] = useState(false);
+  const requestId = useRef(0);
+  const reader = useRef(null);
+  const pending = useRef(false);
 
   useEffect(() => {
+    let savedChannel = "";
     try {
-      setChannel(window.localStorage.getItem(REVIEW_CHANNEL_KEY) || "all");
+      savedChannel = window.localStorage.getItem(REVIEW_CHANNEL_KEY);
       const savedType = window.localStorage.getItem(REVIEW_TYPE_KEY);
-      if (["all", "title", "thumbnail"].includes(savedType)) setTestType(savedType);
+      if (TYPES.includes(savedType)) setTestType(savedType);
     } catch {}
+    setChannel(initialReviewChannel(window.location.search, savedChannel));
+    load();
+    return () => {
+      requestId.current += 1;
+      reader.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
+    if (loading) return;
     try {
       window.localStorage.setItem(REVIEW_CHANNEL_KEY, channel);
       window.localStorage.setItem(REVIEW_TYPE_KEY, testType);
     } catch {}
-  }, [channel, testType]);
+  }, [channel, testType, loading]);
 
   useEffect(() => {
-    if (!undoAction) return undefined;
-    const timer = window.setTimeout(() => setUndoAction(null), 8000);
+    if (!undoAction || undoAction.busy) return undefined;
+    const timer = window.setTimeout(() => setUndoAction(null), 15000);
     return () => window.clearTimeout(timer);
   }, [undoAction]);
 
-  async function load() {
+  async function load(preferred, restart = false) {
+    const id = ++requestId.current;
+    reader.current?.abort();
+    reader.current = new AbortController();
+    setLoading(true);
     setError("");
+    setChoice("");
+    setRetestRun("");
     try {
-      const response = await fetch("/api/queue", { cache: "no-store" });
+      const response = await fetch("/api/queue", {
+        cache: "no-store", signal: AbortSignal.any([reader.current.signal, AbortSignal.timeout(60000)])
+      });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not load review queue.");
-      setRuns(payload.runs || []);
+      if (!response.ok || !payload.ok || !Array.isArray(payload.runs)) throw new Error(payload.error || "Could not load review queue.");
+      if (id !== requestId.current) return null;
+      const updated = payload.runs.map((item) => ({ ...item, testType: item.testType || "unknown" }));
+      const open = new Set(buildReviewQueue(updated).map(reviewKey));
+      const retained = restart ? [] : retainedReviewSkips(runs, updated, skipped);
+      const next = reviewSession(updated, { channel, testType }, retained, []).queue;
+      setSelected(restart ? "" : reviewCursor(next, queue, preferred || reviewKey(run)));
+      setSkipped(retained);
+      setHandledRuns((items) => restart ? [] : items.filter((item) => !open.has(reviewKey(item))));
+      setRuns(updated);
+      setFresh(true);
+      return updated;
     } catch (loadError) {
-      setError(loadError.message || "Could not load review queue.");
+      if (id !== requestId.current) return null;
+      setFresh(false);
+      setError(loadError.name === "TimeoutError" ? "Review queue timed out." : loadError.message || "Could not load review queue.");
+      return null;
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }
 
   const channels = useMemo(
-    () => Array.from(new Set(runs.filter((run) => ["confirmed_finished", "action_conflict"].includes(run.queueStatus)).map((run) => run.channel).filter(Boolean))).sort(),
-    [runs]
+    () => Array.from(new Set([
+      ...(channel === "all" ? [] : [channel]),
+      ...buildReviewQueue(runs).map(reviewChannel),
+      ...handledRuns.map(reviewChannel)
+    ])).sort(),
+    [runs, channel, handledRuns]
   );
-  useEffect(() => {
-    if (!loading && channel !== "all" && !channels.includes(channel)) setChannel("all");
-  }, [channels, channel, loading]);
-  const queue = useMemo(
-    () => buildReviewQueue(runs, { channel, testType, skippedIds: skipped }),
-    [runs, channel, testType, skipped]
+  const { queue, deferred, handled, total } = useMemo(
+    () => reviewSession(runs, { channel, testType }, skipped, handledRuns),
+    [runs, channel, testType, skipped, handledRuns]
   );
-  const safeIndex = queue.length ? Math.min(index, queue.length - 1) : 0;
+  const safeIndex = Math.max(0, queue.findIndex((item) => reviewKey(item) === selected));
   const run = queue[safeIndex] || null;
+  const needsRetest = Boolean(run?.possibleRetest && !run.latestAction);
+  const busy = Boolean(saving || loading);
+  const locked = busy || !fresh;
+  const disabled = locked || !run || (needsRetest && retestRun !== run.testRunId);
   const nextRun = queue[safeIndex + 1] || null;
-  const sessionTotal = Math.max(queue.length + handled, handled);
-  const progressPercent = sessionTotal ? Math.min(100, Math.round((handled / sessionTotal) * 100)) : 100;
-
-  useEffect(() => {
-    if (index >= queue.length) setIndex(Math.max(0, queue.length - 1));
-  }, [queue.length, index]);
+  const progressPercent = total ? Math.round(handled / total * 100) : 0;
 
   useEffect(() => {
     setOpenedStudioRun("");
+    setRetestRun("");
   }, [run?.testRunId]);
 
   useEffect(() => {
@@ -95,9 +136,12 @@ export default function ReviewSessionPage({ session }) {
   }, [nextRun?.testRunId]);
 
   async function complete(action) {
-    if (!run) return;
+    if (!action || !run || disabled || pending.current) return;
+    pending.current = true;
     setSaving(action);
     setError("");
+    setNotice("");
+    setUndoAction(null);
     try {
       const response = await fetch("/api/actions/complete", {
         method: "POST",
@@ -105,24 +149,52 @@ export default function ReviewSessionPage({ session }) {
         body: JSON.stringify({
           testRunId: run.testRunId,
           action,
-          retestConfirmed: true,
+          operationId: crypto.randomUUID(),
+          expectedActionId: run.latestActionId || run.currentActionId || "",
+          retestConfirmed: needsRetest && retestRun === run.testRunId,
           replacePrevious: run.queueStatus === "action_conflict"
         })
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not save outcome.");
-      if (payload.actionId || payload.resolutionId) setUndoAction({ actionId: payload.actionId || "", resolutionId: payload.resolutionId || "", run, action });
-      setRuns((current) => current.filter((item) => item.testRunId !== run.testRunId));
-      setHandled((value) => value + 1);
+      if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not verify the save. Check History.");
+      const standalone = run.testRunId.startsWith("finish_event:");
+      if (payload.test?.testRunId !== run.testRunId || (!payload.duplicate &&
+          (!payload.undoToken || !(standalone ? payload.resolutionId : payload.actionId)))) {
+        throw new Error("Could not verify the save receipt. Check History.");
+      }
+      setRetestRun("");
+      const updated = await load();
+      const stillOpen = payload.conflict || updated?.some((item) =>
+        reviewKey(item) === reviewKey(run) &&
+        ["confirmed_finished", "action_conflict"].includes(item.queueStatus));
+      const counted = Boolean(updated && !payload.duplicate && !stillOpen);
+      if (counted) setHandledRuns((items) => [...items, {
+        testId: run.testId, testRunId: run.testRunId, channel: run.channel,
+        youtubeChannelTitle: run.youtubeChannelTitle, testType: run.testType
+      }]);
+      if (!payload.duplicate) {
+        setUndoAction({
+          actionId: standalone ? "" : payload.actionId, resolutionId: standalone ? payload.resolutionId : "",
+          undoToken: payload.undoToken, action, key: reviewKey(run), title: videoName(run)
+        });
+      }
+      if (stillOpen) setNotice("The decision still conflicts with the recorded result.");
+      else if (payload.duplicate) setNotice("This decision was already recorded.");
+      else if (!updated) setNotice("Decision saved. The queue could not be refreshed.");
     } catch (saveError) {
+      await load();
       setError(saveError.message || "Could not save outcome.");
     } finally {
+      pending.current = false;
       setSaving("");
     }
   }
 
   async function undoComplete() {
-    if (!undoAction?.actionId && !undoAction?.resolutionId) return;
+    if (pending.current || !undoAction?.undoToken) return;
+    pending.current = true;
+    setSaving("UNDO");
+    setNotice("");
     const current = undoAction;
     setUndoAction((value) => value ? { ...value, busy: true } : value);
     setError("");
@@ -130,204 +202,247 @@ export default function ReviewSessionPage({ session }) {
       const response = await fetch("/api/actions/undo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actionId: current.actionId, resolutionId: current.resolutionId })
+        body: JSON.stringify({ actionId: current.actionId, resolutionId: current.resolutionId, undoToken: current.undoToken })
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not undo outcome.");
-      setRuns((items) => items.some((item) => item.testRunId === current.run.testRunId) ? items : [...items, current.run]);
-      setHandled((value) => Math.max(0, value - 1));
-      setUndoAction(null);
+      if (current.resolutionId ? payload.resolutionId !== current.resolutionId : payload.actionId !== current.actionId) {
+        throw new Error("Could not verify the undo receipt. Check History.");
+      }
+      setHandledRuns((items) => items.filter((item) => reviewKey(item) !== current.key));
+      await load(current.key);
+      setNotice("Decision undone.");
     } catch (undoError) {
+      await load();
       setError(undoError.message || "Could not undo outcome.");
+    } finally {
+      pending.current = false;
+      setSaving("");
       setUndoAction(null);
     }
   }
 
+  function navigate(item) {
+    if (pending.current || locked) return;
+    setSelected(reviewKey(item));
+    setChoice("");
+    setRetestRun("");
+    setError("");
+    setNotice("");
+  }
+
   function skipCurrent() {
-    if (!run) return;
-    setSkipped((current) => [...current, run.testRunId]);
+    if (!run || locked || pending.current) return;
+    setSkipped((current) => [...current, reviewKey(run)]);
+    navigate(nextRun || queue[safeIndex - 1]);
+  }
+
+  function restore(items) {
+    if (locked || pending.current) return;
+    const keys = new Set(items.map(reviewKey));
+    setSkipped((current) => current.filter((key) => !keys.has(key)));
+    navigate(items[0]);
   }
 
   function resetSession() {
-    setSkipped([]);
-    setHandled(0);
-    setIndex(0);
-    load();
+    if (busy || pending.current) return;
+    setUndoAction(null);
+    setNotice("");
+    setRetestRun("");
+    load("", true);
   }
+
+  const conflict = run?.queueStatus === "action_conflict";
+  const recorded = run && !run.evidenceDisputed ? explicitOutcomeAction(run) : "";
+  const verified = run && !run.evidenceDisputed && !conflict &&
+    ["studio_explicit", "sheet_explicit"].includes(run.resultEvidence) &&
+    ["winner", "performed_same", "inconclusive"].includes(run.result);
+  const variants = run ? reviewVariants(run) : [];
+  const otherChoice = variants.includes(choice) ? "" : choice;
 
   return (
     <AppShell session={session} active="review">
-      <main className="workspace review-workspace">
-        <section className="page-intro review-intro">
-          <div className="review-intro-copy">
-            <p className="eyebrow">Focused workflow</p>
-            <h2>Review session</h2>
-            <p className="muted">Handle confirmed finishes one at a time without Watching, Missing Data, or setup noise.</p>
-          </div>
-          <div className="review-session-progress">
-            <div className="review-session-stats">
-              <span><strong>{queue.length}</strong> remaining</span>
-              <span><strong>{handled}</strong> handled now</span>
-              <button className="icon-button" type="button" title="Restart session" onClick={resetSession}><RotateCcw size={17} /></button>
+      <main className="workspace review-workspace rs" aria-busy={busy}>
+        <header className="rs-heading">
+          <h1>Review session</h1>
+          <div className="rs-progress">
+            <div className="rs-counts">
+              <span><b>{queue.length}</b> remaining</span>
+              <span><b>{deferred.length}</b> skipped</span>
+              <span><b>{handled}</b> handled</span>
             </div>
-            <div className="review-progress-meta">
-              <span>{handled ? `${progressPercent}% complete` : "Ready to begin"}</span>
-              <strong>{sessionTotal} in this session</strong>
-            </div>
-            <div className="review-progress-track" aria-label={`Review session ${progressPercent}% complete`}>
+            <div className="rs-track" role="progressbar" aria-label="Session progress"
+              aria-valuenow={progressPercent} aria-valuetext={`${handled} of ${total} handled`}>
               <span style={{ width: `${progressPercent}%` }} />
             </div>
           </div>
-        </section>
-
-        <section className="review-toolbar">
-          <label><span>Channel</span><select value={channel} onChange={(event) => { setChannel(event.target.value); setIndex(0); }}><option value="all">All channels</option>{channels.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
-          <div className="filter-control review-type-control">
-            <span className="toolbar-field-label">Test type</span>
-            <div className="segmented" role="group" aria-label="Test type">
-              {[["all", "All"], ["title", "Title"], ["thumbnail", "Thumbnail"]].map(([value, label]) => <button type="button" className={testType === value ? "active" : ""} key={value} onClick={() => { setTestType(value); setIndex(0); }}>{label}</button>)}
-            </div>
+          <div className="rs-tools">
+            <button type="button" title="Refresh queue" aria-label="Refresh queue" disabled={busy}
+              onClick={() => { setNotice(""); load(); }}>
+              <RefreshCw className={loading ? "rs-spin" : ""} size={16} />
+            </button>
+            <button type="button" title="Restart session" aria-label="Restart session" disabled={busy}
+              onClick={resetSession}><RotateCcw size={16} /></button>
           </div>
-          {run ? <span className="review-position">{safeIndex + 1} of {queue.length}</span> : null}
-        </section>
+        </header>
 
-        {error ? <div className="error-banner">{error}</div> : null}
-        {loading ? <div className="empty-state">Loading confirmed tests...</div> : null}
-        {!loading && !run ? (
-          <section className="review-complete-state">
-            <CheckCircle2 size={34} />
-            <h2>Review queue complete</h2>
-            <p>{skipped.length ? `${skipped.length} skipped item${skipped.length === 1 ? " is" : "s are"} hidden for this session.` : "No confirmed tests remain in this scope."}</p>
-            {skipped.length ? <button className="secondary-button" type="button" onClick={() => setSkipped([])}>Review skipped items</button> : <a className="secondary-button" href="/">Return to Detector</a>}
+        <div className="rs-toolbar">
+          <select aria-label="Channel" value={channel} disabled={busy}
+            onChange={(event) => { setChannel(event.target.value); navigate(null); }}>
+            <option value="all">All channels</option>
+            {channels.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
+          <div className="rs-types" role="group" aria-label="Test type">
+            {TYPES.map((type) => (
+              <button key={type} type="button" disabled={busy} aria-pressed={testType === type}
+                onClick={() => { if (type !== testType) { setTestType(type); navigate(null); } }}>
+                {titleCase(type)}
+              </button>
+            ))}
+          </div>
+          {run ? (
+            <nav aria-label="Review queue" className="rs-nav">
+              <button type="button" disabled={locked || safeIndex === 0} title="Previous test" aria-label="Previous test"
+                onClick={() => navigate(queue[safeIndex - 1])}><ChevronLeft size={18} /></button>
+              <span aria-live="polite">{safeIndex + 1} of {queue.length}</span>
+              <button type="button" disabled={locked || !nextRun} title="Next test" aria-label="Next test"
+                onClick={() => navigate(nextRun)}><ChevronRight size={18} /></button>
+            </nav>
+          ) : null}
+        </div>
+
+        {notice ? <p className="rs-message" role="status">{notice}</p> : null}
+        {error ? <div className="rs-message rs-warning" role="alert">
+          <AlertTriangle size={17} /><span>{error}</span>
+          {!fresh ? <button type="button" disabled={busy} onClick={() => load()}>Retry refresh</button> : null}
+        </div> : null}
+        {loading && !run ? <div className="rs-empty" role="status">Loading review queue...</div> : null}
+        {!busy && fresh && !run ? (
+          <section className="rs-empty">
+            {deferred.length ? <Clock3 size={28} /> : <CheckCircle2 size={28} />}
+            <h2>{deferred.length ? "Only skipped tests remain" : handled ? "Review complete" : "No tests to review"}</h2>
+            {deferred.length ? (
+              <button type="button" className="rs-primary" onClick={() => restore(deferred)}>Review skipped tests</button>
+            ) : channel !== "all" || testType !== "all" ? (
+              <button type="button" onClick={() => { setChannel("all"); setTestType("all"); navigate(null); }}>Show all tests</button>
+            ) : <a className="rs-link" href="/">Return to Detector</a>}
           </section>
         ) : null}
 
         {run ? (
-          <article className={`review-card ${run.testType}-test`}>
-            <header className="review-card-header">
-              <div className="review-channel">
-                {run.youtubeChannelThumbnailUrl ? <img src={run.youtubeChannelThumbnailUrl} alt="" /> : <span>{channelInitials(run.channel)}</span>}
-                <div><strong>{run.channel || "Unknown channel"}</strong><em>{run.sourceKind === "app_registry" ? "Studio finish · No sheet row" : "Sheet connected"}</em></div>
+          <article className="rs-review" aria-labelledby="rs-title">
+            <header className="rs-meta">
+              <div className="rs-channel">
+                {run.youtubeChannelThumbnailUrl
+                  ? <img src={run.youtubeChannelThumbnailUrl} alt="" />
+                  : <span>{channelInitials(reviewChannel(run))}</span>}
+                <strong>{reviewChannel(run)}</strong>
               </div>
-              <div className="review-card-badges">
-                <span className={`type-pill ${run.testType}-type`}>{run.testType === "thumbnail" ? <ImageIcon size={14} /> : <Type size={14} />}{titleCase(run.testType)} test</span>
-                <span className="result-pill success">{outcomeLabel(run)}</span>
-              </div>
+              <span>{run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}</span>
+              <span>{run.unregistered ? "Unmatched Studio signal" : run.sourceKind === "app_registry" ? "Studio only" : "Sheet linked"}</span>
+              <strong className={`rs-result ${run.evidenceDisputed || conflict ? "rs-warning" : verified ? "rs-verified" : ""}`}>
+                {run.evidenceDisputed || conflict ? <AlertTriangle size={15} /> : verified ? <CheckCircle2 size={15} /> : null}
+                {reviewResultLabel(run)}
+              </strong>
             </header>
 
-            <div className="review-card-body">
-              <div className="review-primary">
-                {run.currentYoutubeThumbnailUrl ? <img className="review-current-thumbnail" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" /> : null}
-                <p className="eyebrow">Video</p>
-                <h2>{run.videoTitle || run.currentYoutubeTitle || run.videoId}</h2>
-                <p className="review-signal-reason">{run.sourceKind === "app_registry" ? "Confirmed by Studio. No matching row exists in the configured A/B sheet yet." : run.finishEventSource?.includes("studio") ? "Confirmed by a real Studio finish signal." : "Finished according to the configured sheet."}</p>
-                <a className={`studio-button review-studio-button ${openedStudioRun === run.testRunId ? "opened" : ""}`} href={run.studioUrl || "#"} target="_blank" rel="noreferrer" onClick={() => setOpenedStudioRun(run.testRunId)}><ExternalLink size={18} />{openedStudioRun === run.testRunId ? "Studio opened" : "Open Studio"}</a>
-              </div>
-              <ReviewOptions run={run} />
+            <div className="rs-comparison" key={run.testRunId}>
+              <section className="rs-video">
+                {run.currentYoutubeThumbnailUrl ? (
+                  <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
+                ) : null}
+                <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
+                <dl className="rs-timing">
+                  {reviewTiming(run).map(([label, value]) => (
+                    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+                  ))}
+                </dl>
+                <a className="rs-link" href={studioDestination(run)} target="_blank" rel="noreferrer"
+                  onClick={() => setOpenedStudioRun(run.testRunId)}>
+                  <ExternalLink size={16} />{openedStudioRun === run.testRunId ? "Reopen Studio" : "Open Studio"}
+                </a>
+              </section>
+
+              <section className="rs-choices" aria-label="Review decision">
+                {run.evidenceDisputed || conflict ? (
+                  <div className="rs-message rs-warning">
+                    <AlertTriangle size={16} />
+                    <span>{run.evidenceDisputed ? "Verify the conflicting results in Studio."
+                      : `Saved: ${run.latestAction || "unknown"}. ${run.resultEvidence === "studio_explicit" ? "Studio" : "Sheet"}: ${recorded || "check result"}.`}</span>
+                    {conflict && recorded ? <button type="button" disabled={locked} onClick={() => setChoice(recorded)}>Use {recorded}</button> : null}
+                  </div>
+                ) : null}
+                <div className="rs-choices-title">
+                  <h3>Review decision</h3>
+                  {variants.some((slot) => formatReviewShare(run.watchTimeShare?.[slot])) ? <span>Watch time share</span> : null}
+                </div>
+                <div role="group" aria-label="Select variant" className="rs-variants">
+                  {variants.map((slot) => {
+                    const preview = run.thumbnailPreviews?.[slot];
+                    const share = formatReviewShare(run.watchTimeShare?.[slot]);
+                    return (
+                      <button key={slot} type="button" className={`rs-variant option-${slot.toLowerCase()}`} disabled={locked}
+                        aria-pressed={choice === slot} onClick={() => setChoice(slot)}>
+                        <b>{slot}</b>
+                        {preview ? <img src={preview} alt={`Thumbnail ${slot}`} /> : null}
+                        <span>{run.options?.[slot] || (!preview ? `Variant ${slot}` : "")}</span>
+                        {share ? <strong>{share}</strong> : null}
+                        {choice === slot ? <Check size={17} /> : <i />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <select className="rs-other" value={otherChoice} disabled={locked} aria-label="Other outcome"
+                  onChange={(event) => setChoice(event.target.value)}>
+                  <option value="">Other outcome</option>
+                  {OTHER_OUTCOMES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+                {needsRetest ? (
+                  <label className="rs-retest">
+                    <input type="checkbox" checked={retestRun === run.testRunId} disabled={locked}
+                      onChange={(event) => setRetestRun(event.target.checked ? run.testRunId : "")} />
+                    I verified this is a separate retest in Studio.
+                  </label>
+                ) : null}
+              </section>
             </div>
 
-            {run.queueStatus === "action_conflict" ? (
-              <ReviewConflictResolution run={run} saving={saving} onResolve={complete} />
-            ) : null}
-
-            <footer className="review-actions">
-              <div className="review-outcomes" role="group" aria-label="Record review outcome">
-                {REVIEW_OUTCOMES.filter(([value]) => value !== "C" || run.options?.C || run.testType === "thumbnail" && run.thumbnailPreviews?.C).map(([value, label]) => (
-                  <button type="button" className={`review-outcome outcome-${value.toLowerCase()}`} key={value} disabled={Boolean(saving)} onClick={() => complete(value)}>{saving === value ? "Saving..." : label}</button>
-                ))}
-              </div>
-              <div className="review-navigation">
-                <button className="icon-button" type="button" disabled={safeIndex === 0} onClick={() => setIndex((value) => Math.max(0, value - 1))} title="Previous"><ChevronLeft size={18} /></button>
-                <button className="quiet-button" type="button" onClick={skipCurrent}>Skip for now</button>
-                <button className="icon-button" type="button" disabled={safeIndex >= queue.length - 1} onClick={() => setIndex((value) => Math.min(queue.length - 1, value + 1))} title="Next"><ChevronRight size={18} /></button>
-              </div>
+            <footer className="rs-footer">
+              <button type="button" disabled={locked} onClick={skipCurrent}><Clock3 size={16} />Skip for now</button>
+              <button type="button" className="rs-primary" disabled={disabled || !choice} onClick={() => complete(choice)}>
+                <Check size={17} />{saving && saving !== "UNDO" ? "Saving..." : conflict ? "Save correction" : "Save decision"}
+              </button>
             </footer>
           </article>
         ) : null}
 
-        {skipped.length ? (
-          <details className="review-skipped-drawer">
-            <summary>{skipped.length} skipped in this session</summary>
-            <div>
-              {skipped.map((testRunId) => {
-                const item = runs.find((candidate) => candidate.testRunId === testRunId);
-                return (
-                  <button type="button" key={testRunId} onClick={() => setSkipped((current) => current.filter((id) => id !== testRunId))}>
-                    <span>{item?.videoTitle || item?.videoId || "Skipped test"}</span><strong>Restore</strong>
-                  </button>
-                );
-              })}
-            </div>
+        {undoAction ? (
+          <div className="rs-receipt" role="status">
+            <span><strong>{reviewActionLabel(undoAction.action)}</strong> saved for {undoAction.title}</span>
+            <button type="button" onClick={undoComplete} disabled={busy}>
+              <Undo2 size={16} />{undoAction.busy ? "Undoing..." : "Undo"}
+            </button>
+          </div>
+        ) : null}
+
+        {deferred.length ? (
+          <details className="rs-skipped" open={!run || undefined}>
+            <summary>Skipped ({deferred.length})</summary>
+            {deferred.map((item) => (
+              <button key={reviewKey(item)} type="button" disabled={locked} onClick={() => restore([item])}>
+                <span><small>{reviewChannel(item)} / {titleCase(item.testType)}</small>{videoName(item)}</span>
+                <strong>Restore</strong>
+              </button>
+            ))}
           </details>
         ) : null}
       </main>
-      {undoAction ? (
-        <div className="undo-toast" role="status">
-          <span><strong>{labelOutcome(undoAction.action)}</strong> saved. Moving to the next test.</span>
-          <button type="button" onClick={undoComplete} disabled={undoAction.busy}>{undoAction.busy ? "Undoing..." : "Undo"}</button>
-        </div>
-      ) : null}
     </AppShell>
   );
 }
 
-function labelOutcome(action) {
-  return reviewActionLabel(action);
-}
-
-function ReviewOptions({ run }) {
-  const options = ["A", "B", "C"].filter((key) => run.options?.[key] || run.thumbnailPreviews?.[key]);
-  if (!options.length) return <aside className="review-options empty"><ListChecks size={24} /><strong>No A/B options stored</strong><span>Use Studio to inspect the outcome, then record your decision below.</span></aside>;
-  return (
-    <aside className="review-options">
-      <p className="eyebrow">Test options</p>
-      {options.map((key) => (
-        <div className={`review-option option-${key.toLowerCase()}`} key={key}>
-          <span>{key}</span>
-          {run.thumbnailPreviews?.[key] ? <img src={run.thumbnailPreviews[key]} alt={`Thumbnail ${key}`} /> : <strong>{run.options?.[key]}</strong>}
-          {run.watchTimeShare?.[key] !== null && run.watchTimeShare?.[key] !== undefined
-            ? <em>{formatShare(run.watchTimeShare[key])}</em>
-            : null}
-        </div>
-      ))}
-    </aside>
-  );
-}
-
-function ReviewConflictResolution({ run, saving, onResolve }) {
-  const sheetAction = explicitOutcomeAction({
-    result: run.result,
-    resultEvidence: run.resultEvidence,
-    explicitWinnerVariant: run.explicitWinnerVariant
-  });
-  if (!sheetAction) return null;
-  return (
-    <section className="review-conflict-resolution">
-      <div>
-        <strong>Sheet says {sheetAction}; saved decision is {run.latestAction || "different"}.</strong>
-        <span>Use the sheet result to correct the saved decision. The previous value remains in the audit history.</span>
-      </div>
-      <button type="button" disabled={Boolean(saving)} onClick={() => onResolve(sheetAction)}>
-        {saving === sheetAction ? "Fixing..." : `Use sheet result ${sheetAction}`}
-      </button>
-    </section>
-  );
-}
-
-function outcomeLabel(run) {
-  if (run.result === "winner") {
-    return run.explicitWinnerVariant
-      ? `YouTube winner ${run.explicitWinnerVariant}`
-      : "YouTube winner";
-  }
-  if (run.result && run.result !== "unknown") return resultDisplayLabel(run.result);
-  if (run.highestShareVariant) return highestShareDescription(run.highestShareVariant);
-  return run.queueStatus === "action_conflict" ? "Action conflict" : "Confirmed finished";
-}
-
-function formatShare(value) {
-  if (!Number.isFinite(Number(value))) return String(value || "");
-  return `${(Number(value) * 100).toFixed(1)}%`;
+function videoName(run) {
+  return run.videoTitle || run.currentYoutubeTitle || run.videoId || run.finishEventText || "Untitled Studio signal";
 }
 
 function channelInitials(value) {

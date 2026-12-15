@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ScanCancelledError } from "../lib/scan-cancellation.mjs";
 import {
   extractLinkedSpreadsheetIds,
   extractPublicSheetTabs,
   extractPublicSheetTitles,
   normalizeSheetCellValue,
   parsePublicCsvValues,
+  readSpreadsheetValuesFromPublicCsvTabs,
+  verifyApiRanges,
   readWorkbookGraph
 } from "../lib/sheets.js";
 
@@ -36,6 +39,142 @@ test("extracts stable public tab IDs when Google exposes gids", () => {
     { title: "Current", externalTabId: "101" },
     { title: "Archive", externalTabId: "202" }
   ]);
+});
+
+test("public captions keep exact whitespace and do not borrow a sibling gid", () => {
+  const caption = (title) => `<div class="docs-sheet-tab-caption">${title}</div>`;
+  const html = `<div data-sheet-id="0">${caption("A  B ")}</div><div>${caption(" New ")}</div>`;
+  assert.deepEqual(extractPublicSheetTabs(html), [
+    { title: "A  B ", externalTabId: "0" }, { title: " New ", externalTabId: "" }
+  ]);
+  const duplicate = ["A", "B"].map((name) => `<div data-gid="7">${caption(name)}</div>`).join("");
+  assert.deepEqual(extractPublicSheetTabs(duplicate).map((tab) => tab.externalTabId), ["", ""]);
+});
+
+test("exact CSV requests preserve provider names and quarantine first-tab replay", async () => {
+  const titles = ["2 - Jotform -  A/B ", "Manuel Podo A/B ", "Copy "];
+  const requested = [];
+  const request = async (url) => {
+    const name = new URL(url).searchParams.get("sheet");
+    if (!name) return new Response(titles.map((title) => `<div class="docs-sheet-tab-caption">${title}</div>`).join(""));
+    requested.push(name);
+    return new Response(name === titles[1] ? "Old,New\n14 Dec,3 Jan" : "Title A,Title B\nOne,Two",
+      { headers: { "Content-Type": "text/csv; charset=UTF-8" } });
+  };
+  const graph = await readWorkbookGraph({
+    spreadsheetId: "W", readWorkbook: (spreadsheetId) => readSpreadsheetValuesFromPublicCsvTabs({ spreadsheetId, request })
+  });
+  assert.deepEqual(requested, titles);
+  assert.equal(graph[1].title, "Manuel Podo A/B");
+  assert.equal(graph[1].providerTitle, titles[1]);
+  assert.equal(graph[1].values[1][0], "14 Dec");
+  assert.equal(graph[2].readStatus, "failed");
+  assert.match(graph[2].readError, /replay/);
+  assert.deepEqual(graph[2].values, []);
+  assert.equal(graph.readIncomplete, true);
+  assert.equal(graph.workbookReports[0].status, "partial");
+});
+
+test("API ranges match exact names, not offsets; missing and duplicate ranges fail closed", () => {
+  const names = ["First", "A's ", "Third"];
+  const range = { range: "First!A1:B2", values: [["wrong"]] };
+  const result = verifyApiRanges(names.map((title) => ({ title })), names,
+    [{ range: "'A''s '!A1:B1", values: [["correct"]] }, range, range], "W");
+  assert.deepEqual(result.map((tab) => tab.readStatus), ["failed", "fresh", "failed"]);
+  assert.deepEqual(result[1].values, [["correct"]]);
+});
+
+test("workbook-level partial health survives even without a failed tab", async () => {
+  const workbook = [{ title: "Main", values: [] }];
+  workbook.readIncomplete = true;
+  const graph = await readWorkbookGraph({ spreadsheetId: "W", readWorkbook: async () => workbook });
+  assert.equal(graph.readIncomplete, true);
+  assert.equal(graph.workbookReports[0].status, "partial");
+});
+
+test("cancellation stops public tab batches and is not converted into a linked-workbook warning", async () => {
+  const labels = Array.from({ length: 8 }, (_, i) => `<div class="docs-sheet-tab-caption">T${i}</div>`);
+  let reads = 0;
+  await assert.rejects(readSpreadsheetValuesFromPublicCsvTabs({
+    spreadsheetId: "W",
+    request: async (url) => url.includes("/edit?")
+      ? new Response(labels.join("")) : new Response("A,B\n" + ++reads + ",test"),
+    checkpoint: () => { if (reads) throw new ScanCancelledError(); }
+  }), { code: "SCAN_CANCELLED" });
+  assert.equal(reads, 6);
+  await assert.rejects(readWorkbookGraph({
+    spreadsheetId: "W",
+    readWorkbook: async (id) => {
+      if (id !== "W") throw new ScanCancelledError();
+      return Object.assign([{ title: "root", values: [] }], { linkedSpreadsheetIds: ["linked"] });
+    }
+  }), { code: "SCAN_CANCELLED" });
+});
+
+test("HTTP 206, even with a valid CSV body, never becomes a fresh sheet", async () => {
+  const [tab] = await readSpreadsheetValuesFromPublicCsvTabs({
+    spreadsheetId: "W",
+    request: async (url) => url.includes("/edit?")
+      ? new Response('<div class="docs-sheet-tab-caption">A</div>')
+      : new Response("Title A,Title B\nX,Y", { status: 206, headers: { "content-type": "text/csv" } })
+  });
+  assert.equal(tab.readStatus, "failed");
+  assert.deepEqual(tab.values, []);
+});
+
+test("lost stable IDs quarantine only the affected workbook and never follow links from failed tabs", async () => {
+  const knownTabs = [{ spreadsheet_id: "W", external_tab_id: "0", current_title: "Main " }];
+  const visited = [];
+  const graph = await readWorkbookGraph({
+    knownTabs, spreadsheetId: "W",
+    readWorkbook: async (id) => {
+      visited.push(id);
+      return [
+        { title: "Main", values: [["https://docs.google.com/spreadsheets/d/blocked_1234567890123456"]] },
+        { title: "Renamed", externalTabId: 0, values: [["ok"]], identityVerified: true }
+      ];
+    }
+  });
+  assert.deepEqual(visited, ["W"]);
+  assert.equal(graph[0].readStatus, "failed");
+  assert.deepEqual(graph[0].values, []);
+  assert.equal(graph[1].externalTabId, "0");
+  assert.equal(graph[1].readStatus, "fresh");
+  assert.equal(graph.workbookReports[0].status, "partial");
+  const other = await readWorkbookGraph({ knownTabs, spreadsheetId: "B",
+    readWorkbook: async () => [{ title: "Main", values: [] }] });
+  assert.equal(other.readIncomplete, false);
+});
+
+test("invalid workbook identity and explicit partial tabs cannot feed a new graph", async () => {
+  const graph = await readWorkbookGraph({ spreadsheetId: "W", readWorkbook: async () => [
+    { spreadsheetId: "other", title: "one", values: [["x"]] },
+    { title: "two", readStatus: "partial", values: [["x"]] },
+    { title: "three", identityVerified: false, values: [["x"]] }
+  ] });
+  assert.equal(graph.workbookReports[0].status, "failed");
+  assert.equal(graph.tabReadFailures.length, 3);
+  assert.ok(graph.every((sheet) => sheet.values.length === 0));
+});
+
+test("duplicate references at the discovery cap are not mistaken for a truncated graph", async () => {
+  const graph = await readWorkbookGraph({ spreadsheetId: "root", maxWorkbooks: 2,
+    readWorkbook: async (id) => Object.assign([{ title: "A", values: [] }],
+      { linkedSpreadsheetIds: id === "root" ? ["child", "child"] : ["root"] })
+  });
+  assert.equal(graph.readIncomplete, false);
+  assert.equal(graph.workbookReports.length, 2);
+});
+
+test("same-title replacement is partial; renaming the same gid is not", async () => {
+  const knownTabs = [{ spreadsheet_id: "W", external_tab_id: "17", current_title: "Main", previously_active: true }];
+  const read = (title, externalTabId) => readWorkbookGraph({
+    knownTabs, spreadsheetId: "W", readWorkbook: async () => [{ title, externalTabId, values: [] }]
+  });
+  assert.equal((await read("Renamed", "17")).readIncomplete, false);
+  const replaced = await read("Main", "19");
+  assert.equal(replaced.readIncomplete, true);
+  assert.match(replaced.workbookReports[0].error, /Previously active tabs not found/);
 });
 
 test("extracts linked workbook IDs from reference tabs", () => {

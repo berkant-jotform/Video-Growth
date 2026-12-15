@@ -10,7 +10,7 @@ import {
 
 test("default action queue excludes metadata observations and passive monitoring", () => {
   assert.equal(isActionableQueueStatus("confirmed_finished"), true);
-  assert.equal(isActionableQueueStatus("past_due_check"), true);
+  assert.equal(isActionableQueueStatus("past_due_check"), false);
   assert.equal(isActionableQueueStatus("action_conflict"), true);
   assert.equal(isActionableQueueStatus("applied_change_observed"), false);
   assert.equal(isActionableQueueStatus("watching"), false);

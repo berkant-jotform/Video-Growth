@@ -105,6 +105,12 @@ test("legacy name-only policies remain compatible", () => {
   ).mode, "archive");
 });
 
+test("a common gid without a workbook cannot disable another tab and unchanged policies are not reapplied", () => {
+  const policy = { sourceKind: "thumbnail", externalTabId: 0, sheetName: "Archive", mode: "ignore" };
+  assert.equal(sourceTabPolicy({ sourceKind: "thumbnail", spreadsheetId: "W", externalTabId: "0", sheetName: "New" }, [policy]).mode, "active");
+  assert.deepEqual(changedSourceTabPolicies([policy], [policy]), []);
+});
+
 test("policy changes preserve workbook and stable tab identity", () => {
   assert.deepEqual(changedSourceTabPolicies([{
     sourceKind: "thumbnail",

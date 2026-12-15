@@ -1,13 +1,18 @@
 import {
   EXTENSION_CAPABILITIES,
   EXTENSION_VERSION,
+  JOB_TERMINAL_STATUSES,
   channelIdentityConflict,
   finalJobStatus,
   nextRetryAt,
   progressPercent,
   shouldRetryOutboxItem,
   stableEventKey,
-  summarizeChannelCoverage
+  channelReceipts,
+  expectedChannel,
+  studioChannelId,
+  watcherId,
+  normalizeChannels
 } from "./reliability-core.js";
 const DEEP_SCAN_LIMIT = 8;
 const NOTIFICATION_WATCHER_URL = "https://www.youtube.com/";
@@ -15,6 +20,7 @@ const APP_BRIDGE_MATCHES = ["https://video-growth.vercel.app/*", "http://127.0.0
 const PENDING_EVENT_QUEUE_KEY = "pendingConnectorEvents";
 const RECENT_EVENT_KEYS_KEY = "recentConnectorEventKeys";
 const MAX_PENDING_EVENTS = 200;
+const UNSCOPED_QUEUE_KEY = "unscopedConnectorEvents";
 const DEAD_EVENT_QUEUE_KEY = "deadConnectorEvents";
 const MAX_DEAD_EVENTS = 50;
 const OUTBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -90,14 +96,17 @@ const DEFAULT_SETTINGS = {
 let studioScrapePromise = null;
 let watcherOpenPromise = null;
 let connectorJobPromise = null;
+let localScanPromise = null;
+const deepScanTabs = new Set();
 
 chrome.runtime.onInstalled.addListener(async () => {
   const settings = await getSettings();
   if (!settings.connectorId) {
     await chrome.storage.sync.set({ connectorId: crypto.randomUUID() });
   }
-  scheduleHourlyAlarm();
-  scheduleCommandAlarm();
+  await ensureScanAlarms();
+  // Migrate even when the connector is offline or not configured.
+  await editQueue(() => {});
   await injectAppBridgeIntoAppTabs().catch(() => {});
   await recoverInterruptedOperation().catch(() => {});
   await processQueuedConnectorJobs().catch(() => {});
@@ -115,7 +124,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === "youtube-ab-command-poll") {
+    await ensureScanAlarms();
+    await recoverInterruptedOperation().catch(() => {});
     await flushPendingEvents().catch(() => null);
+    if (!studioScrapePromise) {
+      const { lastStudioScanResult: last, refreshReceiptScanId } =
+        await chrome.storage.local.get(["lastStudioScanResult", "refreshReceiptScanId"]);
+      if (refreshReceiptScanId && last?.scanId === refreshReceiptScanId && last.status === "partial") {
+        await requestStudioScrapeGuarded({
+          channelScope: last.scope.channels, testTypeScope: last.scope.testType,
+          openTabsOnly: true
+        }).catch(() => {});
+      }
+    }
     await processQueuedConnectorJobs().catch((error) => appendDiagnosticLog({
       category: "connector_jobs",
       severity: "warning",
@@ -142,12 +163,13 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "studio-notifications") {
+    if (deepScanTabs.has(sender.tab?.id)) {
+      sendResponse({ ok: true, received: 0 });
+      return false;
+    }
     prepareSourceEvents(message.events || [], sender.tab)
-      .then(({ events, rejected }) => postEvents(events, sender.tab?.url || "", {
-        forcePost: Boolean(message.forcePost),
-        channelScope: message.channelScope || [],
-        testTypeScope: message.testTypeScope || "all"
-      }).then((result) => ({ ...result, identityRejected: rejected })))
+      .then(({ events, rejected }) => rejected ? { ok: false, identityRejected: rejected } :
+        postEvents(events, sender.tab?.url || "", { channelScope: events.length ? [events[0].channel] : [] }))
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -164,15 +186,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  if (message?.type === "scan-studio-tab") {
-    requestStudioScrapeGuarded({
-      userInitiated: Boolean(message.interactive || message.userInitiated),
-      avoidTabSwitch: message.avoidTabSwitch !== false,
-      channelScope: message.channelScope || [],
-      testTypeScope: message.testTypeScope || "all"
-    })
-      .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
+  if (["scan-studio-tab", "smart-start-watching", "open-watcher-tabs", "deep-scan-active-videos"].includes(message?.type)) {
+    runLocalScan(message)
+      .then(result => sendResponse(result))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
   if (message?.type === "run-scan-job") {
@@ -199,24 +216,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  if (message?.type === "deep-scan-active-videos") {
-    deepScanActiveVideos()
-      .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-    return true;
-  }
-  if (message?.type === "open-watcher-tabs") {
-    openWatcherTabsGuarded(message.targets || [], { onlyMissing: message.onlyMissing !== false })
-      .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-    return true;
-  }
-  if (message?.type === "smart-start-watching") {
-    openWatcherTabsGuarded([], { onlyMissing: true, runScan: true })
-      .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-    return true;
-  }
   if (message?.type === "get-connector-config") {
     getSettings()
       .then((settings) => {
@@ -236,17 +235,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-function scheduleHourlyAlarm(minutes = 60) {
-  const interval = Math.max(15, Math.min(240, Number(minutes) || 60));
-  chrome.alarms.create("youtube-ab-heartbeat", {
-    delayInMinutes: interval === 60 ? minutesUntilNextHour() : Math.min(interval, 5),
-    periodInMinutes: interval
-  });
+async function ensureScanAlarms(config) {
+  config ??= (await chrome.storage.local.get(["lastConnectorConfig"]).catch(() => ({}))).lastConnectorConfig;
+  const scan = Math.max(15, Math.min(240, Number(config?.pollMinutes) || 60));
+  const command = Math.max(1, Math.min(15, Number(config?.commandPollMinutes) || 1));
+  // Recreating an unchanged alarm restarts its countdown.
+  async function ensure(name, periodInMinutes, delayInMinutes) {
+    const alarm = await chrome.alarms.get(name);
+    if (!config && alarm?.periodInMinutes) return;
+    if (alarm?.periodInMinutes !== periodInMinutes) {
+      await chrome.alarms.create(name, { delayInMinutes, periodInMinutes });
+    }
+  }
+  await Promise.all([
+    ensure("youtube-ab-heartbeat", scan, scan === 60 ? minutesUntilNextHour() : Math.min(scan, 5)),
+    ensure("youtube-ab-command-poll", command, command)
+  ]).catch(error => appendDiagnosticLog({
+    category: "extension_scan", severity: "warning", message: "Could not schedule connector alarms",
+    context: { error: error.message }
+  }).catch(() => {}));
 }
 
 async function runStartupMaintenance() {
-  scheduleHourlyAlarm();
-  scheduleCommandAlarm();
+  await ensureScanAlarms();
   await injectAppBridgeIntoAppTabs().catch(() => {});
   await recoverInterruptedOperation().catch(() => {});
   await sendHeartbeat().catch(() => {});
@@ -259,7 +270,7 @@ async function buildControlStatus() {
     getSettings(),
     readOwnedWatchers(),
     pendingQueueState(),
-    chrome.storage.local.get(["activeConnectorJob", "lastStudioScanAt", "lastStudioScanResult", "lastRuntimeConfigAt", "lastRuntimeConfigOk"])
+    chrome.storage.local.get(["activeConnectorJob", "pendingLocalScan", "lastStudioScanAt", "lastStudioScanResult", "lastRuntimeConfigAt", "lastRuntimeConfigOk"])
   ]);
   return {
     ok: true,
@@ -269,7 +280,7 @@ async function buildControlStatus() {
     capabilities: EXTENSION_CAPABILITIES,
     ownedWatchers,
     pending,
-    activeJob: local.activeConnectorJob || null,
+    activeJob: local.activeConnectorJob || local.pendingLocalScan || null,
     lastScanAt: local.lastStudioScanAt || "",
     lastScan: local.lastStudioScanResult || null,
     runtimeConfig: {
@@ -279,46 +290,28 @@ async function buildControlStatus() {
   };
 }
 
-async function prepareSourceEvents(events, tab) {
+async function prepareSourceEvents(events, tab, watcherTabs) {
+  if (!events.length) return { events: [], rejected: 0 };
+  const cached = watcherTabs || (await chrome.storage.local.get(["lastConnectorConfig"])).lastConnectorConfig?.watcherTabs;
+  const targets = cached || (await scanConfig(await getSettings())).watcherTabs || [];
+  const observed = events[0].channelId;
+  const target = targets.find(item => watcherId(item) === observed);
   const watcher = tab?.id ? await ownedWatcherForTab(tab.id) : null;
-  if (!watcher) {
-    return {
-      events: events.map((event) => ({ ...event, sourceTabId: tab?.id || 0 })),
-      rejected: 0
-    };
-  }
-  const expectedId = watcher.channelId || "";
-  const urlChannelId = String(tab.url || "").match(/\/channel\/(UC[A-Za-z0-9_-]{10,})/i)?.[1] || "";
-  const observedIds = Array.from(new Set(events.map((event) => String(event.channelId || "").trim()).filter(Boolean)));
-  const identityConflict = channelIdentityConflict(expectedId, observedIds, tab.url || "");
-  if (identityConflict) {
-    await appendDiagnosticLog({
-      category: "channel_identity",
-      severity: "error",
-      message: "Dedicated watcher opened under an unexpected channel",
-      context: { expectedChannel: watcher.label, expectedId, observedIds, urlChannelId, tabUrl: tab.url || "", events: events.length }
-    });
+  if (!observed || !target || (watcher && watcher.channelId !== observed) ||
+      channelIdentityConflict(observed, [], tab?.url) ||
+      events.some(event => event.channelId !== observed ||
+        (event.source === "studio_page_status" && (event.structuredStatus !== true ||
+          event.verifiedStatusElement !== true || event.url !== tab?.url ||
+          !event.videoId || event.videoId !== tab.url.match(/^https:\/\/studio\.youtube\.com\/video\/([\w-]+)\/edit(?:[/?#]|$)/)?.[1])))) {
     return { events: [], rejected: events.length };
   }
   return {
-    events: events.map((event) => ({
-      ...event,
-      channel: watcher.label || event.channel || "",
-      channelId: expectedId || event.channelId || "",
-      channelIdentitySource: "owned_watcher",
-      channelIdentityConfidence: expectedId ? "exact" : "label",
-      sourceTabId: tab.id
+    events: events.map(event => ({
+      ...event, channel: target.label || event.channel || "", channelIdentitySource: "observed_studio",
+      channelIdentityConfidence: "exact", sourceTabId: tab.id
     })),
     rejected: 0
   };
-}
-
-function scheduleCommandAlarm(minutes = 1) {
-  const interval = Math.max(1, Math.min(15, Number(minutes) || 1));
-  chrome.alarms.create("youtube-ab-command-poll", {
-    delayInMinutes: interval,
-    periodInMinutes: interval
-  });
 }
 
 async function runStartupCatchupIfNeeded() {
@@ -371,7 +364,11 @@ async function processQueuedConnectorJobs() {
 }
 
 function requestConnectorScanJobGuarded(requestedJobId = "") {
-  if (connectorJobPromise) return connectorJobPromise;
+  if (connectorJobPromise) {
+    if (!requestedJobId) return connectorJobPromise;
+    return connectorJobPromise.then(result => result.jobId === requestedJobId ? result :
+      requestConnectorScanJobGuarded(requestedJobId));
+  }
   connectorJobPromise = runConnectorScanJob(requestedJobId).finally(() => {
     connectorJobPromise = null;
   });
@@ -381,6 +378,25 @@ function requestConnectorScanJobGuarded(requestedJobId = "") {
 async function runConnectorScanJob(requestedJobId = "") {
   const settings = await getSettings();
   requireConfigured(settings);
+  const { activeConnectorJob: previous } = await chrome.storage.local.get(["activeConnectorJob"]);
+  if (previous?.jobId) {
+    if (requestedJobId && requestedJobId !== previous.jobId) {
+      return { ok: false, queued: true, jobId: requestedJobId, error: "Another check is still running." };
+    }
+    requestedJobId = previous.jobId;
+    const { job } = await readRemoteJob(settings, requestedJobId).catch(async error => {
+      if ([403, 404].includes(error.status)) await chrome.storage.local.remove("activeConnectorJob");
+      throw error;
+    });
+    if (JOB_TERMINAL_STATUSES.has(job?.status) || job?.status === "cancel_requested") {
+      if (job.status === "cancel_requested") await updateRemoteJob(settings, requestedJobId, { status: "cancelled" });
+      await chrome.storage.local.remove("activeConnectorJob");
+      return { ok: job.status === "completed", jobId: requestedJobId, status: job.status };
+    }
+    if (previous.completion && job?.claimedBy === settings.connectorId) {
+      return finishRemoteJob(settings, previous);
+    }
+  }
   const claim = await connectorApi(settings, "/api/connector/jobs/claim", {
     method: "POST",
     body: {
@@ -398,70 +414,65 @@ async function runConnectorScanJob(requestedJobId = "") {
     error: requestedJobId ? "This check is queued for another connected browser." : "",
     message: requestedJobId ? "Waiting for the browser assigned to these channels." : "No queued app checks."
   };
-  const remoteConfig = await fetchConnectorConfig(settings).catch(() => null);
-  const requestedChannels = Array.isArray(job.channels) && job.channels.length
-    ? job.channels
-    : Array.isArray(remoteConfig?.channels) ? remoteConfig.channels : splitChannels(settings.channels);
-  await chrome.storage.local.set({
-    activeConnectorJob: {
-      jobId: job.jobId,
-      channels: requestedChannels,
-      testType: job.testType || "all",
-      status: "running",
-      startedAt: new Date().toISOString()
-    }
-  });
+  if (previous?.completion && previous.jobId === job.jobId) return finishRemoteJob(settings, previous);
+  const active = { jobId: job.jobId, channels: job.channels || [], testType: job.testType || "all",
+    status: "running", startedAt: new Date().toISOString(), scanId: previous?.scanId || crypto.randomUUID() };
+  await chrome.storage.local.set({ activeConnectorJob: active });
+  const remoteConfig = await scanConfig(settings);
+  const channels = active.channels.length ? active.channels :
+    remoteConfig.channels?.length ? remoteConfig.channels : splitChannels(settings.channels);
   await updateRemoteJob(settings, job.jobId, {
-    status: "running",
-    progress: jobProgress("starting", "Preparing browser check.", 4, requestedChannels)
+    status: "running", progress: jobProgress("starting", "Preparing browser check.", 4, channels)
   });
-  let results = [];
-  let cancelled = false;
-  try {
-    if (studioScrapePromise) await studioScrapePromise.catch(() => null);
-    results = await requestStudioScrapeGuarded({
-      userInitiated: true,
-      avoidTabSwitch: true,
-      channelScope: requestedChannels,
-      testTypeScope: job.testType || "all",
-      connectorJob: { jobId: job.jobId, settings, channels: requestedChannels }
-    });
-    const tabResults = Array.isArray(results?.tabs) ? results.tabs : [];
-    cancelled = Boolean(results?.cancelled);
-    const coverageInput = tabResults.map((tab) => ({
-      ...tab,
-      checked: tab.ok !== false,
-      bellRead: Boolean(tab.diagnostics?.menuOpened && tab.diagnostics?.notificationOpenResult?.opened !== false),
-      channel: tab.diagnostics?.channel || "",
-      channelId: tab.diagnostics?.channelId || ""
-    }));
-    const coverage = summarizeChannelCoverage(coverageInput, requestedChannels);
-    const status = finalJobStatus(coverage, cancelled);
-    const totals = summarizeScanResults(tabResults);
-    await updateRemoteJob(settings, job.jobId, {
-      status,
-      progress: jobProgress(status, jobCompletionMessage(status, coverage), 100, requestedChannels, coverage),
-      result: { totals, coverage, diagnosis: results?.diagnosis || null, runtimeConfigVersion: results?.runtimeConfigVersion || "" }
-    });
-    return { ok: status !== "failed", accepted: true, jobId: job.jobId, status, tabs: tabResults, coverage };
-  } catch (error) {
-    await updateRemoteJob(settings, job.jobId, {
-      status: "failed",
-      error: error.message,
-      progress: jobProgress("failed", error.message || "Browser check failed.", 100, requestedChannels)
-    }).catch(() => null);
-    throw error;
-  } finally {
-    await chrome.storage.local.remove("activeConnectorJob").catch(() => {});
-  }
+  const results = await requestStudioScrapeGuarded({
+    userInitiated: true, channelScope: channels, testTypeScope: active.testType, remoteConfig, scanId: active.scanId,
+    connectorJob: { jobId: job.jobId, settings, channels }
+  });
+  const { status, receipts: coverage, tabs, diagnosis, runtimeConfigVersion } = results;
+  active.completion = {
+    status, progress: jobProgress(status, jobCompletionMessage(status, coverage), 100, channels, coverage),
+    result: { totals: summarizeScanResults(tabs), coverage, scanId: active.scanId, diagnosis, runtimeConfigVersion }
+  };
+  await chrome.storage.local.set({ activeConnectorJob: active });
+  return { ...await finishRemoteJob(settings, active), tabs };
+}
+
+async function finishRemoteJob(settings, active) {
+  const { job } = await updateRemoteJob(settings, active.jobId, active.completion);
+  const status = job?.status;
+  if (!JOB_TERMINAL_STATUSES.has(status)) throw new Error("Awaiting job completion acknowledgement.");
+  await chrome.storage.local.remove("activeConnectorJob");
+  return { ok: status === "completed", accepted: true, jobId: active.jobId, status, coverage: active.completion.result.coverage };
 }
 
 async function recoverInterruptedOperation() {
-  const local = await chrome.storage.local.get(["activeConnectorJob"]).catch(() => ({}));
-  const active = local.activeConnectorJob;
-  if (!active?.jobId) return null;
-  await chrome.storage.local.remove("activeConnectorJob").catch(() => {});
-  return requestConnectorScanJobGuarded(active.jobId);
+  const local = await chrome.storage.local.get(["activeConnectorJob", "pendingLocalScan"]);
+  if (local.pendingLocalScan && !localScanPromise) runLocalScan(local.pendingLocalScan).catch(() => {});
+  if (local.activeConnectorJob?.jobId && !connectorJobPromise) return requestConnectorScanJobGuarded(local.activeConnectorJob.jobId);
+}
+
+// The popup dispatches one command. Nothing after dispatch depends on the port
+// remaining open. The next command alarm replays an interrupted worker.
+function runLocalScan(message) {
+  if (localScanPromise) return Promise.resolve({ ok: false, error: "A browser scan is already running." });
+  const command = {
+    type: message.type, scanId: message.scanId || crypto.randomUUID(),
+    channelScope: normalizeChannels(message.channelScope), testTypeScope: message.testTypeScope || "all",
+    targets: message.targets || [], onlyMissing: message.onlyMissing !== false,
+    openTabsOnly: message.openTabsOnly === true
+  };
+  localScanPromise = (async () => {
+    await chrome.storage.local.set({ pendingLocalScan: command });
+    try {
+      if (command.openTabsOnly) return await requestStudioScrapeGuarded({ ...command, userInitiated: true });
+      if (command.type === "deep-scan-active-videos") return await deepScanActiveVideos(command);
+      if (command.type !== "scan-studio-tab") return await openWatcherTabsGuarded(command.targets, command);
+      return await requestStudioScrapeGuarded({ ...command, userInitiated: true });
+    } finally {
+      await chrome.storage.local.remove("pendingLocalScan");
+    }
+  })().finally(() => { localScanPromise = null; });
+  return localScanPromise;
 }
 
 async function updateRemoteJob(settings, jobId, update) {
@@ -477,8 +488,8 @@ async function readRemoteJob(settings, jobId) {
 
 async function connectorJobCancelled(jobContext) {
   if (!jobContext?.jobId || !jobContext?.settings) return false;
-  const result = await readRemoteJob(jobContext.settings, jobContext.jobId).catch(() => null);
-  return ["cancel_requested", "cancelled"].includes(result?.job?.status);
+  const result = await readRemoteJob(jobContext.settings, jobContext.jobId);
+  return result.job?.status === "cancel_requested" || JOB_TERMINAL_STATUSES.has(result.job?.status);
 }
 
 async function connectorApi(settings, path, options = {}) {
@@ -491,7 +502,11 @@ async function connectorApi(settings, path, options = {}) {
     ...(options.body ? { body: JSON.stringify(options.body) } : {})
   }, 20_000);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.ok === false) throw new Error(payload.error || `Extension control request failed: ${response.status}`);
+  if (!response.ok || payload.ok !== true) {
+    const error = new Error(payload.error || `Extension control request failed: ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return payload;
 }
 
@@ -514,11 +529,12 @@ function jobCompletionMessage(status, coverage) {
 }
 
 function requestStudioScrapeGuarded(options = {}) {
-  if (studioScrapePromise) return studioScrapePromise;
-  studioScrapePromise = requestStudioScrape(options).finally(() => {
-    studioScrapePromise = null;
+  const previous = studioScrapePromise || Promise.resolve();
+  const operation = previous.catch(() => {}).then(() => requestStudioScrape(options)).finally(() => {
+    if (studioScrapePromise === operation) studioScrapePromise = null;
   });
-  return studioScrapePromise;
+  studioScrapePromise = operation;
+  return operation;
 }
 
 function openWatcherTabsGuarded(requestedTargets = [], options = {}) {
@@ -529,114 +545,124 @@ function openWatcherTabsGuarded(requestedTargets = [], options = {}) {
   return watcherOpenPromise;
 }
 
-async function requestStudioScrape(options = {}) {
-  const runtimeConfig = await runtimeConfigForScan();
-  const scanOptions = { ...options, runtimeConfig };
-  const initialTabs = await collectScrapeTabs({
-    preferStudio: runtimeConfig.scanOrder === "studio_first" || !scanOptions.userInitiated,
-    includeYoutube: true
+async function scanConfig(settings) {
+  return fetchConnectorConfig(settings).catch(async () => {
+    const { lastConnectorConfig } = await chrome.storage.local.get(["lastConnectorConfig"]);
+    return lastConnectorConfig || {};
   });
-  if (!initialTabs.length && runtimeConfig.openYoutubeFallback) await ensureNotificationWatcherForScan(scanOptions);
-  const tabs = initialTabs.length
-    ? initialTabs
-    : await collectScrapeTabs({ preferStudio: runtimeConfig.scanOrder === "studio_first" || !scanOptions.userInitiated, includeYoutube: true });
-  let results = await scrapeTabs(tabs, scanOptions);
-  const cancelled = results.some((item) => item.cancelled);
-  if (!cancelled && runtimeConfig.openYoutubeFallback && shouldRetryWithNotificationWatcher(results, tabs, scanOptions)) {
-    await openNotificationPage({ active: false }).catch(() => null);
-    await delay(Math.max(1200, Number(runtimeConfig.waitAfterOpenMs || 1200) + 2000));
-    const retryTabs = await collectScrapeTabs({ preferStudio: Boolean(scanOptions.userInitiated), includeYoutube: true });
-    const retryResults = await scrapeTabs(retryTabs, scanOptions);
-    results = mergeScanResults(results, retryResults);
-  }
-  if (!cancelled && shouldDeepScanFallback(results, scanOptions)) {
-    const deepScan = await deepScanActiveVideos({ limit: 4, reason: "finish-signal-fallback" }).catch((error) => ({ ok: false, error: error.message }));
-    if (Array.isArray(deepScan.results) && deepScan.results.length) {
-      results = mergeScanResults(results, deepScan.results.map((item) => ({
-        ...item,
-        tabTitle: item.tabTitle || item.videoTitle || "Deep scan",
-        tabUrl: item.tabUrl || item.studioUrl || "",
-        diagnostics: {
-          ...(item.diagnostics || {}),
-          deepScanFallback: true,
-          deepScanReason: deepScan.error || ""
-        }
-      })));
-    }
-  }
-  await saveStudioScanResults(results, scanOptions);
-  await sendHeartbeat({ lastStudioScan: await buildLastStudioScanPayload() }).catch(() => {});
-  return { ok: true, cancelled, tabs: results, diagnosis: buildScanDiagnosis(results), scope: scanScopeSummary(scanOptions), runtimeConfigVersion: runtimeConfig.version || "" };
 }
 
-async function ensureNotificationWatcherForScan(options = {}) {
-  const tab = await openNotificationPage({ active: Boolean(options.userInitiated && options.avoidTabSwitch === false) }).catch(() => null);
-  if (tab?.tabId) await waitForTabReady(tab.tabId, 6000).catch(() => {});
-  if (options.userInitiated && options.avoidTabSwitch === false && tab?.tabId) {
-    await chrome.tabs.update(tab.tabId, { active: true }).catch(() => {});
-    await delay(800);
-  }
-}
-
-async function scrapeTabs(tabs, options = {}) {
+async function requestStudioScrape(options = {}) {
+  const settings = await getSettings();
+  requireConfigured(settings);
+  const remote = options.remoteConfig || await scanConfig(settings);
+  const runtimeConfig = await runtimeConfigForScan();
+  const watcherTabs = remote.watcherTabs || [];
+  const channelScope = normalizeChannels(options.channelScope?.length ? options.channelScope :
+    remote.channels?.length ? remote.channels : watcherTabs.length ? watcherTabs.map(item => item.label) : settings.channels);
+  const scanOptions = { ...options, channelScope, runtimeConfig, watcherTabs };
+  const scope = scanScopeSummary(scanOptions);
+  const context = { scanId: options.scanId || crypto.randomUUID(), jobId: options.connectorJob?.jobId || "", scope, watcherTabs };
+  const ids = new Set(channelScope.map(channel => expectedChannel(channel, watcherTabs)).filter(Boolean));
   const results = [];
-  for (let index = 0; index < tabs.length; index += 1) {
-    const tab = tabs[index];
+  let cancelled = false;
+  const tabs = await collectScrapeTabs(runtimeConfig.openYoutubeFallback);
+  for (const id of ids) {
     if (await connectorJobCancelled(options.connectorJob)) {
-      results.push({ ok: true, cancelled: true, tabId: tab.id, tabTitle: tab.title || "", tabUrl: tab.url || "" });
+      cancelled = true;
       break;
     }
-    if (options.connectorJob?.jobId) {
-      await updateRemoteJob(options.connectorJob.settings, options.connectorJob.jobId, {
+    if (context.jobId) {
+      const current = channelReceipts(results, context);
+      await updateRemoteJob(settings, context.jobId, {
         status: "running",
-        progress: jobProgress(
-          "checking",
-          `Checking browser tab ${index + 1} of ${tabs.length}.`,
-          progressPercent(index, tabs.length),
-          options.connectorJob.channels
-        )
-      }).catch(() => null);
+        progress: jobProgress("checking", "Checking Studio notifications.",
+          progressPercent(current.filter(item => item.committed).length, channelScope.length), channelScope, current)
+      });
     }
-    try {
-      await waitForTabReady(tab.id, 3000).catch(() => {});
-      await ensureContentScript(tab.id);
-      const response = await chrome.tabs.sendMessage(tab.id, {
-        type: "scrape-studio-notifications",
-        forcePost: Boolean(options.userInitiated),
-        channelScope: options.channelScope || [],
-        testTypeScope: options.testTypeScope || "all",
-        runtimeConfig: options.runtimeConfig || DEFAULT_RUNTIME_CONFIG
-      });
-      const expected = tab.expectedWatcher || null;
-      const identityConflict = Boolean(expected && Number(response?.identityRejected || 0) > 0);
-      results.push({
-        tabId: tab.id,
-        tabTitle: tab.title || "",
-        tabUrl: tab.url || "",
-        ...response,
-        identityConflict,
-        ...(identityConflict ? { ok: false, error: "Studio tab is showing a different channel than its watcher assignment." } : {}),
-        diagnostics: {
-          ...(response?.diagnostics || {}),
-          ...(expected ? {
-            channel: expected.label || response?.diagnostics?.channel || "",
-            channelId: expected.channelId || response?.diagnostics?.channelId || "",
-            channelIdentitySource: "owned_watcher"
-          } : {})
-        }
-      });
-    } catch (error) {
-      results.push({ tabId: tab.id, tabTitle: tab.title || "", tabUrl: tab.url || "", ok: false, error: error.message });
+    const candidates = tabs.filter(tab => (tab.expectedWatcher?.channelId || studioChannelId(tab.url) ||
+      tab.studioStatus?.channelId) === id);
+    const target = watcherTabs.find(item => watcherId(item) === id);
+    const hasWatcher = candidates.some(tab => tab.expectedWatcher || studioChannelId(tab.url) === id);
+    let read = false;
+    for (const tab of candidates) {
+      if (tab !== candidates[0] && await connectorJobCancelled(options.connectorJob)) {
+        cancelled = true;
+        break;
+      }
+      const result = await captureTab(tab, id, scanOptions);
+      results.push(result);
+      if (result.captureVerified && ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod)) {
+        read = true;
+        break;
+      }
+    }
+    if (cancelled) break;
+    if (!read && !hasWatcher && !options.openTabsOnly && runtimeConfig.openYoutubeFallback &&
+        studioChannelId(target?.url) === id && !(await connectorJobCancelled(options.connectorJob))) {
+      try {
+        const tab = await chrome.tabs.create({ url: target.url, active: false });
+        const watcher = watcherRecord(tab, target);
+        await saveOwnedWatcher(watcher);
+        results.push(await captureTab({ ...tab, expectedWatcher: watcher }, id, scanOptions));
+      } catch (error) {
+        results.push({ expectedChannelId: id, ok: false, error: error.message });
+      }
     }
   }
-  return results;
+  if (!cancelled && !options.openTabsOnly && shouldDeepScanFallback(results, scanOptions)) {
+    const deep = await deepScanActiveVideos({ ...scanOptions, limit: 4, reason: "finish-signal-fallback" });
+    results.push(...deep.results);
+  }
+  cancelled ||= await connectorJobCancelled(options.connectorJob);
+  const pending = await editQueue(queue => queue);
+  const receipts = channelReceipts(results, { ...context, pending });
+  const status = finalJobStatus(receipts, cancelled);
+  const diagnosis = status === "completed"
+    ? { severity: "ok", code: "verified", message: jobCompletionMessage(status, receipts) }
+    : { severity: "warn", code: status, message: jobCompletionMessage(status, receipts) };
+  await saveStudioScanResults(results, { ...scanOptions, ...context, receipts, status, diagnosis });
+  await sendHeartbeat({ lastStudioScan: await buildLastStudioScanPayload() }).catch(() => {});
+  return { ok: status === "completed", cancelled, status, tabs: results, diagnosis, scope, receipts,
+    scanId: context.scanId, runtimeConfigVersion: runtimeConfig.version || "" };
 }
 
-function shouldRetryWithNotificationWatcher(results, tabs, options = {}) {
-  const totals = summarizeScanResults(results);
-  if (totals.candidates || totals.received) return false;
-  const hasYoutubeTab = tabs.some((tab) => /^https:\/\/www\.youtube\.com\//i.test(tab.url || ""));
-  return Boolean(options.userInitiated || !hasYoutubeTab);
+async function captureTab(tab, expectedChannelId, options) {
+  const result = { tabId: tab.id, tabTitle: tab.title || "", tabUrl: tab.url || "", expectedChannelId };
+  try {
+    await waitForTabReady(tab.id, 8000);
+    await ensureContentScript(tab.id);
+    const response = await chrome.tabs.sendMessage(tab.id, {
+      type: "scrape-studio-notifications", runtimeConfig: options.runtimeConfig || DEFAULT_RUNTIME_CONFIG
+    });
+    const diagnostics = response?.diagnostics || {};
+    const events = response?.events || [];
+    result.diagnostics = diagnostics;
+    result.candidates = events.length;
+    const current = await chrome.tabs.get(tab.id);
+    const observed = diagnostics.channelId;
+    if (!expectedChannelId || !observed || observed !== expectedChannelId ||
+        channelIdentityConflict(expectedChannelId, [observed], current.url) ||
+        events.some(event => event.channelId !== observed)) {
+      result.identityConflict = true;
+      throw new Error("The observed Studio channel does not match the requested channel.");
+    }
+    if (!response.ok || !Array.isArray(response.events) || diagnostics.url !== current.url) {
+      throw new Error(response?.error || "Studio page changed or capture was incomplete.");
+    }
+    const { events: verified, rejected } = await prepareSourceEvents(events, current, options.watcherTabs);
+    if (rejected) throw new Error("Unverified channel or page-status evidence.");
+    result.captureVerified = true;
+    // The backend's scope filter takes labels even for requests addressed by ID.
+    const channelScope = options.channelScope.map(channel =>
+      options.watcherTabs.find(target => watcherId(target) === channel)?.label || channel);
+    const payload = await postEvents(verified, current.url, { ...options, channelScope });
+    return { ...result, ...payload, previews: verified.slice(0, 3).map(event => ({
+      title: event.videoTitle || "", videoId: event.videoId || "", text: event.rawText
+    })) };
+  } catch (error) {
+    return { ...result, ok: false, error: error.message, deferred: result.candidates || 0 };
+  }
 }
 
 function shouldDeepScanFallback(results, options = {}) {
@@ -647,30 +673,23 @@ function shouldDeepScanFallback(results, options = {}) {
   return results.some((item) => /^https:\/\/studio\.youtube\.com\//i.test(item.tabUrl || ""));
 }
 
-function mergeScanResults(first, second) {
-  const map = new Map();
-  for (const item of [...first, ...second]) {
-    const key = item.tabId || item.tabUrl || `${item.tabTitle}-${map.size}`;
-    map.set(key, item);
-  }
-  return Array.from(map.values());
-}
-
 async function saveStudioScanResults(results, options = {}) {
   await chrome.storage.local.set({
     lastStudioScanAt: new Date().toISOString(),
     lastStudioScanResult: {
+      scanId: options.scanId, jobId: options.jobId, receipts: options.receipts, status: options.status,
+      openTabsOnly: options.openTabsOnly === true,
       tabs: results.map(summarizeTabScanResult),
       totals: summarizeScanResults(results),
       scope: scanScopeSummary(options),
       runtimeConfigVersion: options.runtimeConfig?.version || "",
-      diagnosis: buildScanDiagnosis(results)
+      diagnosis: options.diagnosis
     }
   });
   await appendDiagnosticLog({
     category: "extension_scan",
-    severity: buildScanDiagnosis(results).severity || "info",
-    message: buildScanDiagnosis(results).message || "Extension scan completed",
+    severity: options.diagnosis.severity,
+    message: options.diagnosis.message,
     context: {
       totals: summarizeScanResults(results),
       tabs: results.slice(0, 8).map((tab) => ({
@@ -696,48 +715,20 @@ function scanScopeSummary(options = {}) {
   return { channels, testType };
 }
 
-async function collectScrapeTabs(options = {}) {
-  const includeYoutube = options.includeYoutube !== false;
-  const preferStudio = Boolean(options.preferStudio);
-  const [studioTabs, youtubeTabs] = await Promise.all([
-    chrome.tabs.query({ url: "https://studio.youtube.com/*" }),
-    includeYoutube ? chrome.tabs.query({ url: "https://www.youtube.com/*" }) : Promise.resolve([])
-  ]);
-  const watcherTab = includeYoutube ? await getNotificationWatcherTab() : null;
-  const notificationTabs = youtubeTabs.filter((tab) => isLikelyNotificationTab(tab));
-  const youtubeFallbackTabs = youtubeTabs
-    .filter((tab) => tab.id && tab.id !== watcherTab?.id && !notificationTabs.some((item) => item.id === tab.id))
-    .slice(0, 2);
-  const ownedWatchers = await readOwnedWatchers();
-  const enrichedStudioTabs = [];
-  for (const tab of studioTabs) {
-    const expectedWatcher = ownedWatchers.find((item) => item.tabId === tab.id) || null;
-    enrichedStudioTabs.push({ ...(await enrichStudioTab(tab)), expectedWatcher });
+async function collectScrapeTabs(includeYoutube) {
+  const studioTabs = await chrome.tabs.query({ url: "https://studio.youtube.com/*" });
+  if (includeYoutube) {
+    // YouTube home is only useful if its account controls expose an exact ID.
+    const fallback = await getNotificationWatcherTab();
+    if (fallback) studioTabs.push(fallback);
   }
-  const ranked = [
-    ...enrichedStudioTabs.map((tab) => ({
-      ...tab,
-      scanKind: classifyStudioTab(tab),
-      scanRank: (preferStudio ? 0 : 10) + rankStudioTab(tab)
-    })),
-    ...(watcherTab ? [{ ...watcherTab, scanKind: "youtube_bell_watcher", scanRank: preferStudio ? 80 : 0 }] : []),
-    ...notificationTabs.map((tab) => ({ ...tab, scanKind: "youtube_notifications", scanRank: preferStudio ? 81 : 1 })),
-    ...youtubeFallbackTabs.map((tab) => ({ ...tab, scanKind: "youtube_fallback", scanRank: preferStudio ? 82 : 2 }))
-  ].sort((a, b) => a.scanRank - b.scanRank || String(a.title || "").localeCompare(String(b.title || "")));
-
-  const map = new Map();
-  for (const tab of ranked) {
-    if (!tab.id) continue;
-    const key = scrapeTabKey(tab);
-    if (!map.has(key)) map.set(key, tab);
-  }
-  const ownedCount = enrichedStudioTabs.filter((tab) => tab.expectedWatcher).length;
-  return Array.from(map.values()).slice(0, Math.min(30, Math.max(12, ownedCount + 4)));
-}
-
-function isLikelyNotificationTab(tab) {
-  const text = `${tab.url || ""} ${tab.title || ""}`.toLowerCase();
-  return text.includes("/notifications") || text.includes("notifications") || text.includes("bildirim");
+  const owned = await readOwnedWatchers();
+  const tabs = await Promise.all(studioTabs.map(async tab => {
+    const expectedWatcher = owned.find(item => item.tabId === tab.id);
+    if (!expectedWatcher && !studioChannelId(tab.url)) return enrichStudioTab(tab);
+    return { ...tab, expectedWatcher };
+  }));
+  return tabs.sort((a, b) => rankStudioTab(a) - rankStudioTab(b));
 }
 
 async function enrichStudioTab(tab) {
@@ -760,30 +751,18 @@ function classifyStudioTab(tab) {
 
 function rankStudioTab(tab) {
   if (tab.expectedWatcher) return 0;
+  if (tab.url?.startsWith("https://www.youtube.com/")) return 40;
   const kind = classifyStudioTab(tab);
   if (kind === "studio_channel") return 10;
   if (kind === "studio_other") return 20;
   return 30;
 }
 
-function scrapeTabKey(tab) {
-  if (tab.scanKind === "youtube_bell_watcher") return `youtube_bell_watcher:${tab.id}`;
-  if (tab.scanKind === "youtube_notifications" || isLikelyNotificationTab(tab)) return `youtube_notifications:${new URL(tab.url || "https://www.youtube.com").origin}`;
-  if (tab.scanKind === "youtube_fallback") return `youtube_fallback:${tab.id}`;
-  const url = String(tab.url || "");
-  if (tab.expectedWatcher?.channelId) return `studio_channel:${tab.expectedWatcher.channelId}`;
-  const videoId = url.match(/\/video\/([A-Za-z0-9_-]{6,})/)?.[1] || "";
-  if (videoId) return `studio_video:${videoId}`;
-  const channelId = url.match(/(UC[A-Za-z0-9_-]{10,})/)?.[1] || tab.studioStatus?.channelId || "";
-  if (channelId) return `studio_channel:${channelId}`;
-  const channelName = tab.studioStatus?.channel || "";
-  if (channelName) return `studio_channel_name:${channelName.toLowerCase()}`;
-  return `tab:${tab.id}`;
-}
-
 function summarizeTabScanResult(tab) {
   return {
     tabId: tab.tabId,
+    expectedChannelId: tab.expectedChannelId, identityConflict: Boolean(tab.identityConflict),
+    accepted: Number(tab.accepted || 0), deferred: Number(tab.deferred || 0),
     tabTitle: tab.tabTitle || "",
     tabUrl: tab.tabUrl || "",
     ok: tab.ok !== false,
@@ -818,121 +797,6 @@ function summarizeScanResults(results) {
     },
     { tabs: 0, failed: 0, received: 0, matched: 0, unmatched: 0, ignored: 0, youtubeResolved: 0, queued: 0, duplicate: 0, candidates: 0 }
   );
-}
-
-function buildScanDiagnosis(results) {
-  const totals = summarizeScanResults(results);
-  const tabs = results.map((item) => ({ ...item, diagnostics: item.diagnostics || {} }));
-  const menuOpened = tabs.filter((item) => item.diagnostics.menuOpened).length;
-  const notificationButtons = tabs.filter((item) => item.diagnostics.notificationButtonFound).length;
-  const visibleContainers = tabs.reduce((sum, item) => sum + Number(item.diagnostics.visibleNotificationContainers || 0), 0);
-  const bodySnippetCount = tabs.reduce((sum, item) => sum + Number(item.diagnostics.bodySnippetCount || 0), 0);
-  const rawWindowCount = tabs.reduce((sum, item) => sum + Number(item.diagnostics.rawWindowCount || 0), 0);
-  const finishHintCount = tabs.reduce((sum, item) => sum + Number(item.diagnostics.finishHintCount || 0), 0);
-  const buttonFoundButNotOpened = tabs.some((item) =>
-    item.diagnostics.notificationButtonFound &&
-    item.diagnostics.notificationOpenResult &&
-    item.diagnostics.notificationOpenResult.opened === false
-  );
-
-  if (!totals.tabs) {
-    return {
-      severity: "warn",
-      code: "no_studio_tabs",
-      message: "No Studio or YouTube bell tabs were open during the extension scan.",
-      action: "Open a watched Studio channel or YouTube home from the extension, then scan again."
-    };
-  }
-  if (totals.failed >= totals.tabs) {
-    return {
-      severity: "warn",
-      code: "all_tabs_failed",
-      message: "The extension could not read any open Studio or YouTube tab.",
-      action: "Reload the Studio or YouTube tabs, confirm Chrome extension permissions, then scan again."
-    };
-  }
-  if (totals.candidates > 0 && totals.received === 0 && totals.ignored === 0) {
-    if (totals.duplicate >= totals.candidates) {
-      return {
-        severity: "ok",
-        code: "already_processed",
-        message: "The extension saw A/B finish text that was already processed.",
-        action: ""
-      };
-    }
-    if (totals.queued > 0) {
-      return {
-        severity: "warn",
-        code: "queued_for_retry",
-        message: "The extension found A/B finish text but could not post it yet.",
-        action: "The signal was saved locally and will retry automatically."
-      };
-    }
-    return {
-      severity: "warn",
-      code: "send_failed",
-      message: "The extension found A/B finish text but the app did not record it.",
-      action: "Check the connector token and app URL in extension settings."
-    };
-  }
-  if (totals.candidates > 0 && totals.unmatched > 0 && totals.matched === 0) {
-    return {
-      severity: "info",
-      code: "needs_matching",
-      message: "Finish signals were captured, but none matched a known sheet row.",
-      action: "The dashboard will show them as unregistered if automatic matching cannot resolve them."
-    };
-  }
-  if (totals.candidates > 0 && totals.ignored >= totals.candidates && totals.matched === 0 && totals.unmatched === 0) {
-    return {
-      severity: "warn",
-      code: "only_non_finish_text",
-      message: "The extension only found running-table or non-finish A/B text.",
-      action: "Use Check now again after the YouTube bell opens, or keep YouTube home open so the bell menu can be read."
-    };
-  }
-  if (totals.candidates > 0) {
-    return {
-      severity: "ok",
-      code: "signals_found",
-      message: "A/B finish signals were captured and sent to the app.",
-      action: ""
-    };
-  }
-  if (!notificationButtons) {
-    return {
-      severity: "warn",
-      code: "notification_button_missing",
-      message: "No Studio notification button was found in the checked tabs.",
-      action: "Open the normal Studio channel page, not only a video editor or analytics page, then scan again."
-    };
-  }
-  if (!menuOpened && !visibleContainers) {
-    return {
-      severity: "warn",
-      code: "notification_surface_missing",
-      message: buttonFoundButNotOpened
-        ? "The extension found the YouTube bell button but could not open the notification list."
-        : "Studio was open, but the extension could not open or see the notification list.",
-      action: buttonFoundButNotOpened
-        ? "Update to the newest extension and run Check now again. If it still misses, use I see a missed notification."
-        : "Run Check now again. If it still misses visible text, use I see a missed notification."
-    };
-  }
-  if (bodySnippetCount > 0 || rawWindowCount > 0 || finishHintCount > 0) {
-    return {
-      severity: "warn",
-      code: "parser_missed_visible_text",
-      message: "The page contained A/B-looking text, but no event was sent.",
-      action: "This is likely a parser issue; share the Latest extension scan details."
-    };
-  }
-  return {
-    severity: "info",
-    code: "no_finish_text_seen",
-    message: "The extension scanned Studio successfully, but no A/B finish text was visible.",
-    action: "Keep a Studio tab open and run Check now again. If it still misses visible text, use I see a missed notification."
-  };
 }
 
 async function ensureContentScript(tabId) {
@@ -1025,66 +889,100 @@ function isAppBridgeUrl(url) {
     /^http:\/\/127\.0\.0\.1:8770(?:\/|$)/i.test(value);
 }
 
+// Persist before sending. Storage edits never wait on the network; the delivery
+// lane re-reads the queue and settles only the IDs in its own snapshot.
+let queueTail = Promise.resolve();
+let deliveryTail = Promise.resolve();
+function editQueue(fn) {
+  const operation = queueTail.then(async () => {
+    const local = await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY, RECENT_EVENT_KEYS_KEY, DEAD_EVENT_QUEUE_KEY, UNSCOPED_QUEUE_KEY]);
+    const pending = local[PENDING_EVENT_QUEUE_KEY] || [];
+    const recent = local[RECENT_EVENT_KEYS_KEY] || {};
+    const dead = local[DEAD_EVENT_QUEUE_KEY] || [];
+    const unscoped = [];
+    const now = Date.now();
+    for (const key of Object.keys(recent)) {
+      if (now - recent[key] >= RECENT_EVENT_TTL_MS) delete recent[key];
+    }
+    const queue = [];
+    for (const entry of [...(local[UNSCOPED_QUEUE_KEY] || []), ...pending]) {
+      const item = entry.event ? entry : { event: entry };
+      item.id ||= crypto.randomUUID();
+      item.key ||= stableEventKey(item.event);
+      const queuedAt = Date.parse(item.queuedAt);
+      item.expiresAt ||= new Date((Number.isFinite(queuedAt) ? queuedAt : now) + OUTBOX_TTL_MS).toISOString();
+      if (Date.parse(item.expiresAt) <= now) {
+        dead.push({ ...item, deadAt: new Date(now).toISOString(), deadReason: "retry_expired" });
+        continue;
+      }
+      // v1 lost the requested scope on enqueue. Preserve the original signal
+      // apart from the retry queue instead of replaying it under a wider scope.
+      if (!Array.isArray(item.scope?.channels) || !["all", "title", "thumbnail"].includes(item.scope.testType)) {
+        unscoped.push(item);
+        continue;
+      }
+      if (item.event.source === "studio_page_status" && !item.event.structuredStatus) {
+        dead.push({ ...item, deadAt: new Date(now).toISOString(), deadReason: "unverified_legacy_page" });
+      } else if (!recent[item.key]) queue.push(item);
+    }
+    const result = fn(queue, recent, dead);
+    await chrome.storage.local.set({
+      [PENDING_EVENT_QUEUE_KEY]: queue,
+      [RECENT_EVENT_KEYS_KEY]: Object.fromEntries(Object.entries(recent).slice(-500)),
+      [UNSCOPED_QUEUE_KEY]: unscoped.filter(item => !recent[item.key]),
+      [DEAD_EVENT_QUEUE_KEY]: dead.slice(-MAX_DEAD_EVENTS)
+    });
+    return result;
+  });
+  queueTail = operation.catch(() => {});
+  return operation;
+}
+
+function deliveryLane(fn) {
+  const result = deliveryTail.then(fn);
+  deliveryTail = result.catch(() => {});
+  return result;
+}
+
 async function postEvents(events, tabUrl, options = {}) {
   if (!events.length) return { ok: true, received: 0 };
   const settings = await getSettings();
   requireConfigured(settings);
-  await flushPendingEvents(settings).catch(() => null);
-  const forcePost = Boolean(options.forcePost);
-  // Manual checks may re-read old DOM rows, but they must never bypass the
-  // durable duplicate guard. The server remains a second idempotency layer.
-  const freshEvents = await filterDuplicateEvents(events);
-  if (!freshEvents.length) {
-    return { ok: true, received: 0, matched: 0, unmatched: 0, ignored: 0, duplicate: events.length };
-  }
-  const { response, payload } = await sendEventsBatch(settings, freshEvents, tabUrl, {
-    channelScope: options.channelScope || [],
-    testTypeScope: options.testTypeScope || "all"
-  }).catch(async (error) => {
-    await enqueuePendingEvents(freshEvents, tabUrl, error.message);
-    await appendDiagnosticLog({
-      category: "connector_events",
-      severity: "warning",
-      message: "Connector events queued for retry",
-      context: { tabUrl, events: freshEvents.length, error: error.message }
-    });
-    return {
-      response: { ok: true },
-      payload: { ok: true, received: 0, matched: 0, unmatched: 0, ignored: 0, queued: freshEvents.length, error: error.message }
-    };
-  });
-  await chrome.storage.local.set({
-    lastEventPostAt: new Date().toISOString(),
-    lastEventPostResult: payload,
-    lastEventPostOk: response.ok
-  });
-  if (!response.ok) {
-    await appendDiagnosticLog({
-      category: "connector_events",
-      severity: "error",
-      message: payload.error || `Connector event post failed: ${response.status}`,
-      context: { status: response.status, tabUrl, events: events.length }
-    });
-    throw new Error(payload.error || `Connector event post failed: ${response.status}`);
-  }
-  if (!payload.queued) await rememberPostedEvents(freshEvents);
-  await appendDiagnosticLog({
-    category: "connector_events",
-    severity: payload.queued ? "warning" : payload.matched ? "info" : "warning",
-    message: "Connector events posted",
-    context: {
-      tabUrl,
-      received: payload.received || freshEvents.length,
-      matched: payload.matched || 0,
-      unmatched: payload.unmatched || 0,
-      ignored: payload.ignored || 0,
-      youtubeResolved: payload.youtubeResolved || 0,
-      queued: payload.queued || 0,
-      duplicate: events.length - freshEvents.length,
-      forcePost
+  const scope = scanScopeSummary(options);
+  const submitted = await editQueue((queue, recent, dead) => {
+    const submitted = [];
+    const seen = new Set();
+    for (const event of events) {
+      const key = stableEventKey(event);
+      if (seen.has(key)) {
+        submitted.push({ key, duplicate: true });
+        continue;
       }
+      seen.add(key);
+      if (recent[key]) {
+        submitted.push({ key, duplicate: true });
+        continue;
+      }
+      let item = queue.find(row => row.key === key && JSON.stringify(scope) === JSON.stringify(row.scope));
+      if (!item) {
+        item = { id: crypto.randomUUID(), key, scope, event, tabUrl, attempts: 0,
+          queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + OUTBOX_TTL_MS).toISOString() };
+        if (queue.length >= MAX_PENDING_EVENTS) {
+          dead.push({ ...item, deadAt: item.queuedAt, deadReason: "outbox_capacity_exceeded" });
+          submitted.push({ key, overflow: true });
+          continue;
+        }
+        queue.push(item);
+      }
+      submitted.push({ key, id: item.id });
+    }
+    return submitted;
   });
-  return { ...payload, duplicate: events.length - freshEvents.length };
+  const result = await deliveryLane(() => deliverPending(settings, submitted));
+  await chrome.storage.local.set({
+    lastEventPostAt: new Date().toISOString(), lastEventPostResult: result, lastEventPostOk: result.ok && !result.deferred
+  });
+  return result;
 }
 
 async function sendEventsBatch(settings, events, tabUrl, options = {}) {
@@ -1106,152 +1004,134 @@ async function sendEventsBatch(settings, events, tabUrl, options = {}) {
     })
   }, 20_000);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `Connector event post failed: ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(payload?.error || `Connector event post failed: ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return { response, payload };
 }
 
-async function enqueuePendingEvents(events, tabUrl, reason = "") {
-  const local = await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY]).catch(() => ({}));
-  const current = Array.isArray(local[PENDING_EVENT_QUEUE_KEY]) ? local[PENDING_EVENT_QUEUE_KEY] : [];
-  const pendingKeys = new Set(current.map((item) => eventKey(item.event || item)));
-  const uniqueEvents = [];
-  for (const event of events) {
-    const key = eventKey(event);
-    if (pendingKeys.has(key)) continue;
-    pendingKeys.add(key);
-    uniqueEvents.push(event);
-  }
-  const combined = [
-    ...current,
-    ...uniqueEvents.map((event) => ({
-      event,
-      tabUrl,
-      reason,
-      attempts: 0,
-      queuedAt: new Date().toISOString(),
-      lastTriedAt: "",
-      nextAttemptAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + OUTBOX_TTL_MS).toISOString()
-    }))
-  ];
-  const overflow = combined.slice(0, Math.max(0, combined.length - MAX_PENDING_EVENTS)).map((item) => ({
-    ...item,
-    deadAt: new Date().toISOString(),
-    deadReason: "outbox_capacity_exceeded"
-  }));
-  if (overflow.length) await appendDeadEvents(overflow);
-  const next = combined.slice(-MAX_PENDING_EVENTS);
-  await chrome.storage.local.set({ [PENDING_EVENT_QUEUE_KEY]: next });
+function flushPendingEvents(settings = null) {
+  return deliveryLane(async () => {
+    const resolved = settings || await getSettings();
+    requireConfigured(resolved);
+    const delivery = await deliverPending(resolved);
+    // Heartbeats and alarms share this lane. A heartbeat may drain the outbox
+    // just before a poll or worker shutdown. Never redate a read without rescanning.
+    if (delivery.settledChannels.length) {
+      const { lastStudioScanResult: last } = await chrome.storage.local.get(["lastStudioScanResult"]);
+      if (last?.scanId && last.status === "partial" && last.receipts?.some(item =>
+        item.deferred && delivery.settledChannels.includes(item.expectedChannelId))) {
+        await chrome.storage.local.set({ refreshReceiptScanId: last.scanId });
+      }
+    }
+    return delivery;
+  });
 }
 
-async function flushPendingEvents(settings = null) {
-  const resolvedSettings = settings || await getSettings();
-  requireConfigured(resolvedSettings);
-  const local = await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY]).catch(() => ({}));
-  const queue = Array.isArray(local[PENDING_EVENT_QUEUE_KEY]) ? local[PENDING_EVENT_QUEUE_KEY] : [];
-  if (!queue.length) return { ok: true, flushed: 0, remaining: 0 };
-  const fresh = [];
-  const remaining = [];
-  const expired = [];
-  for (const item of queue) {
-    const event = item.event || item;
-    if (await isRecentDuplicate(event)) continue;
-    if (item.expiresAt && new Date(item.expiresAt).getTime() <= Date.now()) {
-      expired.push({ ...item, deadAt: new Date().toISOString(), deadReason: "retry_expired" });
-      continue;
+function eventDisposition(result) {
+  if (result?.processingStatus === "ignored") return "ignored";
+  if (typeof result?.eventId === "string" && result.eventId.trim() &&
+      ["matched", "unmatched", "duplicate"].includes(result.processingStatus)) return result.processingStatus;
+  return "deferred";
+}
+
+async function deliverPending(settings, submitted = null) {
+  const settledChannels = new Set();
+  const counts = { matched: 0, unmatched: 0, ignored: 0, duplicate: 0, deferred: 0, youtubeResolved: 0 };
+  const failures = [];
+  const items = await editQueue((queue, recent) => {
+    if (!submitted) return queue.filter(item => shouldRetryOutboxItem(item));
+    const ready = [];
+    for (const entry of submitted) {
+      const item = queue.find(row => row.id === entry.id);
+      if (entry.duplicate || recent[entry.key]) counts.duplicate++;
+      else if (item && shouldRetryOutboxItem(item)) ready.push(item);
+      else {
+        counts.deferred++;
+        if (entry.overflow) failures.push("Outbox full; signal moved to failed deliveries.");
+      }
     }
-    if (!shouldRetryOutboxItem(item)) {
-      remaining.push(item);
-      continue;
-    }
-    fresh.push({ ...item, event });
+    return ready;
+  });
+  const batches = new Map();
+  for (const item of items) {
+    const group = item.single ? item.id : JSON.stringify(item.scope);
+    if (!batches.has(group)) batches.set(group, []);
+    batches.get(group).push(item);
   }
-  if (expired.length) await appendDeadEvents(expired);
-  if (!fresh.length) {
-    await chrome.storage.local.set({ [PENDING_EVENT_QUEUE_KEY]: remaining });
-    return { ok: true, flushed: 0, remaining: remaining.length, expired: expired.length };
+  // Bound each retry request independently of the total durable queue.
+  const chunks = [];
+  for (const group of batches.values()) {
+    for (let index = 0; index < group.length; index += 25) chunks.push(group.slice(index, index + 25));
   }
-  try {
-    const events = fresh.map((item) => item.event);
-    await sendEventsBatch(resolvedSettings, events, "pending-retry");
-    await rememberPostedEvents(events);
-    await chrome.storage.local.set({ [PENDING_EVENT_QUEUE_KEY]: remaining });
-    await appendDiagnosticLog({
-      category: "connector_events",
-      severity: "info",
-      message: "Pending connector events retried successfully",
-      context: { flushed: events.length, deferred: remaining.length, expired: expired.length }
-    });
-    return { ok: true, flushed: events.length, remaining: remaining.length, expired: expired.length };
-  } catch (error) {
-    const next = fresh.map((item) => ({
-      ...item,
-      attempts: Number(item.attempts || 0) + 1,
-      lastTriedAt: new Date().toISOString(),
-      nextAttemptAt: nextRetryAt(Number(item.attempts || 0) + 1),
-      reason: error.message
+  for (const batch of chunks) {
+    const scope = batch[0].scope;
+    const active = await editQueue((queue, recent) => batch.filter(item => {
+      if (recent[item.key]) { counts.duplicate++; return false; }
+      if (queue.some(row => row.id === item.id)) return true;
+      counts.deferred++;
+      return false;
     }));
-    const combined = [...remaining, ...next].slice(-MAX_PENDING_EVENTS);
-    await chrome.storage.local.set({ [PENDING_EVENT_QUEUE_KEY]: combined });
-    return { ok: false, flushed: 0, remaining: combined.length, error: error.message };
+    if (!active.length) continue;
+    let results = [];
+    let error = "";
+    let isolate = false;
+    try {
+      const { payload } = await sendEventsBatch(settings, active.map(item => item.event), active[0].tabUrl || "pending-retry", {
+        channelScope: scope.channels, testTypeScope: scope.testType
+      });
+      if (payload?.ok === true && Array.isArray(payload.results) &&
+          (payload.rawReceived === undefined || payload.rawReceived === active.length)) results = payload.results;
+    } catch (cause) {
+      error = cause.message;
+      // A rejected payload must not keep healthy siblings trapped in its batch.
+      isolate = [400, 413, 422].includes(cause.status);
+    }
+    // The endpoint may expand or collapse rows. Never align a shorter list by index.
+    const ambiguous = results.length !== active.length;
+    await editQueue((queue, recent) => {
+      for (const [index, item] of active.entries()) {
+        const result = ambiguous ? null : results[index];
+        const status = eventDisposition(result);
+        const position = queue.findIndex(row => row.id === item.id);
+        counts[status]++;
+        if (position < 0) continue;
+        if (status === "deferred") {
+          const attempts = Number(item.attempts || 0) + 1;
+          Object.assign(queue[position], {
+            attempts, lastTriedAt: new Date().toISOString(), nextAttemptAt: nextRetryAt(attempts),
+            single: item.single || isolate || !error, reason: error || "Missing individual acknowledgement."
+          });
+          continue;
+        }
+        queue.splice(position, 1);
+        if (status !== "ignored") recent[item.key] = Date.now();
+        settledChannels.add(item.event.channelId);
+        if (result.youtubeResolved) counts.youtubeResolved++;
+      }
+    });
+    if (error) failures.push(error);
   }
-}
-
-async function appendDeadEvents(items) {
-  const local = await chrome.storage.local.get([DEAD_EVENT_QUEUE_KEY]).catch(() => ({}));
-  const current = Array.isArray(local[DEAD_EVENT_QUEUE_KEY]) ? local[DEAD_EVENT_QUEUE_KEY] : [];
-  await chrome.storage.local.set({ [DEAD_EVENT_QUEUE_KEY]: [...current, ...items].slice(-MAX_DEAD_EVENTS) });
-}
-
-async function filterDuplicateEvents(events) {
-  const fresh = [];
-  for (const event of events) {
-    if (!(await isRecentDuplicate(event))) fresh.push(event);
-  }
-  return fresh;
-}
-
-async function isRecentDuplicate(event) {
-  const key = eventKey(event);
-  const recent = await readRecentEventKeys();
-  const timestamp = Number(recent[key] || 0);
-  return Boolean(timestamp && Date.now() - timestamp < RECENT_EVENT_TTL_MS);
-}
-
-async function rememberPostedEvents(events) {
-  const recent = await readRecentEventKeys();
-  const now = Date.now();
-  for (const event of events) recent[eventKey(event)] = now;
-  const pruned = Object.fromEntries(
-    Object.entries(recent)
-      .filter(([, timestamp]) => now - Number(timestamp || 0) < RECENT_EVENT_TTL_MS)
-      .slice(-500)
-  );
-  await chrome.storage.local.set({ [RECENT_EVENT_KEYS_KEY]: pruned }).catch(() => {});
-}
-
-async function readRecentEventKeys() {
-  const local = await chrome.storage.local.get([RECENT_EVENT_KEYS_KEY]).catch(() => ({}));
-  return local[RECENT_EVENT_KEYS_KEY] && typeof local[RECENT_EVENT_KEYS_KEY] === "object"
-    ? local[RECENT_EVENT_KEYS_KEY]
-    : {};
-}
-
-function eventKey(event) {
-  return stableEventKey(event);
-}
-
-function normalizeEventKeyText(value) {
-  return String(value || "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 260);
+  const accepted = counts.matched + counts.unmatched;
+  const remaining = (await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY]))[PENDING_EVENT_QUEUE_KEY]?.length || 0;
+  return { ...counts, accepted, received: accepted, flushed: accepted + counts.duplicate,
+    settledChannels: [...settledChannels], remaining, queued: counts.deferred,
+    ok: !counts.deferred, error: failures[0] || (counts.deferred ? "Awaiting delivery acknowledgement." : "") };
 }
 
 async function openWatcherTabs(requestedTargets = [], options = {}) {
   const settings = await getSettings();
   requireConfigured(settings);
   const config = await fetchConnectorConfig(settings);
-  const watcherTabs = requestedTargets.length ? requestedTargets : config.watcherTabs || [];
+  const selected = options.channelScope?.length
+    ? new Set(options.channelScope.map(channel => expectedChannel(channel, config.watcherTabs)).filter(Boolean))
+    : null;
+  const watcherTabs = (requestedTargets.length ? requestedTargets : config.watcherTabs || [])
+    .filter(target => !selected || selected.has(watcherId(target)));
   const unconfigured = watcherTabs.filter((target) => !target?.url);
-  const targets = watcherTabs.filter((target) => target?.url);
+  const targets = watcherTabs.filter(target => studioChannelId(target?.url) && watcherId(target) === studioChannelId(target.url));
   if (!targets.length) {
     const heartbeat = await sendHeartbeat().catch((error) => ({ ok: false, error: error.message }));
     return {
@@ -1284,14 +1164,18 @@ async function openWatcherTabs(requestedTargets = [], options = {}) {
   let scan = null;
   if (options.runScan !== false) {
     if (opened.length) await delay(1500);
-    scan = await requestStudioScrapeGuarded().catch((error) => ({ ok: false, error: error.message }));
+    scan = await requestStudioScrapeGuarded({
+      scanId: options.scanId, remoteConfig: config, openTabsOnly: options.openTabsOnly,
+      channelScope: options.channelScope?.length ? options.channelScope : requestedTargets.map(item => item.label).filter(Boolean),
+      testTypeScope: options.testTypeScope
+    }).catch((error) => ({ ok: false, error: error.message }));
   }
   await chrome.storage.local.set({
     lastWatcherOpenAt: new Date().toISOString(),
     lastWatcherOpenCount: opened.length
   });
   return {
-    ok: true,
+    ok: scan?.ok !== false,
     opened,
     alreadyOpen: targets.length - targetsToOpen.length,
     totalTargets: targets.length,
@@ -1407,14 +1291,13 @@ async function fetchConnectorConfig(settings) {
     }
   }, 15_000);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `Connector config failed: ${response.status}`);
+  if (!response.ok || !Array.isArray(payload.watcherTabs)) throw new Error(payload.error || `Connector config failed: ${response.status}`);
   await chrome.storage.local.set({
     lastConnectorConfigAt: new Date().toISOString(),
     lastConnectorConfig: payload
   });
   await syncOwnedWatchersWithConfig(payload).catch(() => {});
-  scheduleHourlyAlarm(payload.pollMinutes);
-  scheduleCommandAlarm(payload.commandPollMinutes);
+  await ensureScanAlarms(payload);
   return payload;
 }
 
@@ -1429,7 +1312,10 @@ async function syncOwnedWatchersWithConfig(config = {}) {
       keep.push(watcher);
       continue;
     }
-    if (watcher.owned && watcher.tabId) await chrome.tabs.remove(watcher.tabId).catch(() => {});
+    const current = watcher.owned && watcher.tabId ? await chrome.tabs.get(watcher.tabId).catch(() => null) : null;
+    if (current && studioChannelId(current.url) === watcher.channelId && !current.active) {
+      await chrome.tabs.remove(watcher.tabId).catch(() => {});
+    }
   }
   if (keep.length !== stored.length) {
     await chrome.storage.local.set({
@@ -1445,13 +1331,22 @@ async function deepScanActiveVideos(options = {}) {
   const config = await fetchConnectorConfig(settings);
   const activeTests = Array.isArray(config.activeTests) ? config.activeTests : [];
   const limit = Math.max(1, Math.min(DEEP_SCAN_LIMIT, Number(options.limit || DEEP_SCAN_LIMIT)));
-  const targets = uniqueStudioTargets(activeTests).slice(0, limit);
+  const watcherTabs = config.watcherTabs || [];
+  const channelScope = options.channelScope?.length ? options.channelScope : config.channels?.length ? config.channels : watcherTabs.map(item => item.label);
+  const allowed = new Set(channelScope.map(channel => expectedChannel(channel, watcherTabs)).filter(Boolean));
+  const targets = uniqueStudioTargets(activeTests.filter(run =>
+    (!options.testTypeScope || options.testTypeScope === "all" || run.testType === options.testTypeScope) &&
+    allowed.has(expectedChannel(run.channel, watcherTabs)) &&
+    (!run.youtubeChannelId || run.youtubeChannelId === expectedChannel(run.channel, watcherTabs)) &&
+    run.studioUrl?.startsWith("https://studio.youtube.com/video/" + run.videoId + "/")
+  )).slice(0, limit);
   const opened = [];
   const results = [];
 
   for (const target of targets) {
     try {
       const tab = await chrome.tabs.create({ url: target.studioUrl, active: false });
+      deepScanTabs.add(tab.id);
       opened.push({ tabId: tab.id, videoId: target.videoId, channel: target.channel, title: target.videoTitle });
     } catch (error) {
       results.push({ ok: false, videoId: target.videoId, error: error.message });
@@ -1462,8 +1357,9 @@ async function deepScanActiveVideos(options = {}) {
 
   for (const item of opened) {
     try {
-      await ensureContentScript(item.tabId);
-      const response = await chrome.tabs.sendMessage(item.tabId, { type: "scrape-studio-notifications" });
+      if (await connectorJobCancelled(options.connectorJob)) break;
+      const tab = await chrome.tabs.get(item.tabId);
+      const response = await captureTab(tab, expectedChannel(item.channel, watcherTabs), { ...options, channelScope, watcherTabs });
       results.push({ ...item, ...response });
     } catch (error) {
       results.push({ ...item, ok: false, error: error.message });
@@ -1474,6 +1370,7 @@ async function deepScanActiveVideos(options = {}) {
   const tabIds = opened.map((item) => item.tabId).filter(Boolean);
   if (tabIds.length) {
     await chrome.tabs.remove(tabIds).catch(() => {});
+    for (const id of tabIds) deepScanTabs.delete(id);
   }
 
   const received = results.reduce((sum, item) => sum + Number(item.received || item.inserted || 0), 0);
@@ -1484,7 +1381,7 @@ async function deepScanActiveVideos(options = {}) {
   });
 
   return {
-    ok: true,
+    ok: results.length > 0 && results.every(result => result.ok),
     limit,
     reason: options.reason || "",
     candidates: activeTests.length,
@@ -1498,7 +1395,8 @@ async function deepScanActiveVideos(options = {}) {
 async function sendHeartbeat(extraPayload = {}) {
   const settings = await getSettings();
   requireConfigured(settings);
-  const remoteConfig = await fetchConnectorConfig(settings).catch(() => null);
+  const remoteConfig = extraPayload.lastStudioScan ? (await chrome.storage.local.get(["lastConnectorConfig"])).lastConnectorConfig :
+    await fetchConnectorConfig(settings).catch(() => null);
   const reportedChannels = Array.isArray(remoteConfig?.channels) && remoteConfig.channels.length
     ? remoteConfig.channels
     : splitChannels(settings.channels);
@@ -1609,12 +1507,13 @@ async function sendHeartbeat(extraPayload = {}) {
 }
 
 async function pendingQueueState() {
-  const local = await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY, DEAD_EVENT_QUEUE_KEY]).catch(() => ({}));
+  const local = await chrome.storage.local.get([PENDING_EVENT_QUEUE_KEY, DEAD_EVENT_QUEUE_KEY, UNSCOPED_QUEUE_KEY]);
   const queue = Array.isArray(local[PENDING_EVENT_QUEUE_KEY]) ? local[PENDING_EVENT_QUEUE_KEY] : [];
   const dead = Array.isArray(local[DEAD_EVENT_QUEUE_KEY]) ? local[DEAD_EVENT_QUEUE_KEY] : [];
   return {
     count: queue.length,
     deadCount: dead.length,
+    unscopedCount: local[UNSCOPED_QUEUE_KEY]?.length || 0,
     oldestQueuedAt: queue[0]?.queuedAt || "",
     newestQueuedAt: queue[queue.length - 1]?.queuedAt || "",
     maxAttempts: queue.reduce((max, item) => Math.max(max, Number(item.attempts || 0)), 0)
@@ -1626,10 +1525,10 @@ function buildQuietSelfTest({ settings, studioTabs, youtubeTabs, notificationWat
   if (!settings.appUrl) issues.push("missing_app_url");
   if (!settings.connectorToken) issues.push("missing_connector_token");
   if (!studioTabs.length) issues.push("no_studio_tabs");
-  if (!youtubeTabs.length) issues.push("no_youtube_tabs");
-  if (!notificationWatcherTab) issues.push("no_youtube_watcher");
   if (appBridge?.ok === false || Number(appBridge?.failed || 0) > 0) issues.push("dashboard_bridge_failed");
   if (Number(pendingState?.count || 0) > 0) issues.push("pending_events");
+  if (pendingState?.unscopedCount) issues.push("unscoped_legacy_events");
+  if (Number(pendingState?.deadCount || 0) > 0) issues.push("failed_deliveries");
   if (pendingFlush?.ok === false) issues.push("pending_retry_failed");
   return {
     ok: issues.length === 0,
@@ -1682,6 +1581,7 @@ async function buildLastStudioScanPayload() {
   const result = local.lastStudioScanResult || {};
   return {
     checkedAt: local.lastStudioScanAt,
+    scanId: result.scanId || "", jobId: result.jobId || "", receipts: result.receipts || [], status: result.status || "partial",
     totals: result.totals || {},
       tabs: Array.isArray(result.tabs)
         ? result.tabs.slice(0, 8).map((tab) => ({
@@ -1699,12 +1599,16 @@ async function buildLastStudioScanPayload() {
           menuOpened: Boolean(tab.diagnostics?.menuOpened),
           channel: tab.diagnostics?.channel || "",
           channelId: tab.diagnostics?.channelId || "",
+          observedChannelId: tab.diagnostics?.channelId || "",
+          expectedChannelId: tab.expectedChannelId || "",
           rawWindowCount: Number(tab.diagnostics?.rawWindowCount || 0),
           finishHintCount: Number(tab.diagnostics?.finishHintCount || 0),
           accessibleNotificationCount: Number(tab.diagnostics?.accessibleNotificationCount || 0),
           debugSample: tab.diagnostics?.debugSample || "",
           notificationOpenResult: tab.diagnostics?.notificationOpenResult || null,
-          pageIdentity: tab.diagnostics?.pageIdentity || null,
+          pageIdentity: null,
+          readMethod: tab.diagnostics?.readMethod || "unread",
+          identityConflict: Boolean(tab.identityConflict),
           previews: Array.isArray(tab.previews) ? tab.previews.slice(0, 3) : []
         }))
       : [],

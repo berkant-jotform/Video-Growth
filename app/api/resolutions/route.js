@@ -10,7 +10,9 @@ const ALLOWED_ACTIONS = new Set(["ignore", "match"]);
 export async function POST(request) {
   try {
     const session = await requireSession();
-    const body = await request.json().catch(() => ({}));
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") throw badRequest("Invalid resolution.");
+    const operationId = String(body.operationId || "").trim();
     const targetType = String(body.targetType || "").trim();
     const targetId = String(body.targetId || "").trim();
     const action = String(body.action || "ignore").trim();
@@ -23,21 +25,23 @@ export async function POST(request) {
       if (!testRunId) throw badRequest("Missing testRunId.");
       const match = await matchFinishEventToTestRun({
         eventId: targetId,
+        operationId,
         testRunId,
         actorName: session.actorName,
         note: body.note || ""
       });
-      return json({ ok: true, match });
+      return json({ ok: true, match, duplicate: match.duplicate });
     }
     const resolution = await resolveReviewItem({
       targetType,
       targetId,
+      operationId,
       action,
       actorName: session.actorName,
       note: body.note || "",
       metadata: body.metadata || {}
     });
-    return json({ ok: true, resolution });
+    return json({ ok: true, resolution, ...resolution });
   } catch (error) {
     return errorJson(error);
   }

@@ -2,75 +2,49 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>YouTube A/B Tests Connector</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Studio Watcher</title>
     <link rel="stylesheet" href="extension.css" />
   </head>
   <body class="popup">
-    <main class="panel compact">
-      <header class="popup-brand">
-        <img src="icons/icon-48.png" alt="" />
-        <div>
-          <span>YouTube A/B Tests</span>
-          <h1>Studio Watcher</h1>
-        </div>
-        <span id="versionBadge" class="version-badge">v...</span>
+    <main>
+      <header>
+        <img src="icons/icon-48.png" width="34" height="34" alt="" />
+        <div><small>YouTube A/B Tests</small><h1>Studio Watcher</h1></div>
+        <span id="versionBadge"></span>
+        <button id="options" aria-label="Extension settings" title="Extension settings"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-settings" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg></button>
       </header>
-      <section id="healthPanel" class="health-panel neutral">
-        <span class="health-indicator" aria-hidden="true"></span>
-        <div>
-          <strong id="healthTitle">Checking connection...</strong>
-          <p id="healthText">Looking for your watched Studio channels.</p>
+      <section class="overview">
+        <div id="healthPanel" class="health">
+          <div id="meter" aria-hidden="true"><strong id="ratio">...</strong></div>
+          <div><h2 id="healthTitle">Checking status</h2><p id="healthText" aria-live="polite">Reading channel checks...</p></div>
         </div>
+        <button class="primary" id="smartStart" disabled><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-refresh-cw" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg><span id="primaryTitle">Checking status</span></button>
+        <p id="summary" role="status"></p>
       </section>
-      <section class="automation-card">
-        <div>
-          <span class="automation-label">Recommended</span>
-          <strong id="primaryTitle">Next best action</strong>
-          <p id="primaryHint">Checking the safest automatic step.</p>
-        </div>
-        <button id="smartStart">Start watching + check</button>
-        <p id="summary" class="status" role="status" aria-live="polite">Checking status...</p>
+      <section id="coverage" hidden>
+        <div class="section-title"><h3>Channels</h3><small id="watcherCount"></small></div>
+        <div id="watcherButtons"></div>
       </section>
-      <section class="watcher-menu">
-        <div class="menu-title">
-          <strong>Channel coverage</strong>
-          <span id="watcherCount">Loading...</span>
-        </div>
-        <div id="watcherButtons" class="watcher-buttons"></div>
-        <button id="openWatchers" class="open-watchers-button">Open missing channels</button>
-      </section>
-      <details class="tools-panel">
-        <summary>
-          <span>Tools and diagnostics</span>
-          <em id="scanLogSummary">No scan yet</em>
-        </summary>
-        <div class="tools-panel-body">
-          <p class="hint">Use these only when the recommended action reports a problem.</p>
-          <div class="actions stacked">
-            <button id="scan">Check open tabs only</button>
-            <button id="openNotifications">Open YouTube home</button>
-            <button id="deepScan">Check active test pages</button>
-          <button id="heartbeat">Check connection</button>
+      <details>
+        <summary><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-activity" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg> Tools &amp; diagnostics <small id="scanLogSummary"></small><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-down" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></summary>
+        <div class="tools">
+          <div class="actions">
+            <button id="scan"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-panels-top-left" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="M9 21V9"></path></svg> Check open tabs</button>
+            <button id="deepScan"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-scan-line" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><path d="M7 12h10"></path></svg> Check test pages</button>
+            <button id="heartbeat"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-radio" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"></path><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"></path><circle cx="12" cy="12" r="2"></circle><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"></path><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"></path></svg> Test connection</button>
+            <button id="openNotifications"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-external-link" aria-hidden="true"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></svg> YouTube home</button>
           </div>
-          <div id="scanLogBody" class="scan-log-body"></div>
+          <p id="toolStatus" role="status"></p>
           <dl>
-            <div>
-              <dt>Dashboard</dt>
-              <dd id="dashboardBridge">Not checked yet</dd>
-            </div>
-            <div>
-              <dt>Last connection check</dt>
-              <dd id="lastHeartbeat">Never</dd>
-            </div>
-            <div>
-              <dt>Last finish signal</dt>
-              <dd id="lastEvent">Never</dd>
-            </div>
+            <div><dt>Dashboard bridge</dt><dd id="dashboardBridge"></dd></div>
+            <div><dt>Connection check</dt><dd id="lastHeartbeat"></dd></div>
+            <div><dt>Signal delivery</dt><dd id="lastEvent"></dd></div>
           </dl>
+          <div id="scanLogBody"></div>
         </div>
       </details>
-      <button id="options" class="popup-settings-button">Extension settings</button>
     </main>
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

@@ -22,8 +22,8 @@ const ROW_OPTIONS = [
   },
   {
     value: "current_view",
-    title: "Tests with reviewer actions only",
-    description: "A narrow operational subset, not the complete test history."
+    title: "Reviewer history",
+    description: "Tests with actions, including undone decisions."
   },
   {
     value: "everything",
@@ -53,169 +53,164 @@ export default function HistoryExportDrawer({
   recent,
   onClose,
   onRecentChange,
-  onRerunFilters,
-  onChangeScope,
-  onWidenScope
+  onChangeScope
 }) {
   const [rows, setRows] = useState("all_completed");
   const [contents, setContents] = useState("workbook");
   const [includeReviewerNotes, setIncludeReviewerNotes] = useState(false);
-  const [preview, setPreview] = useState(null);
-  const [previewLoading, setPreviewLoading] = useState(true);
-  const [previewError, setPreviewError] = useState("");
+  const [override, setOverride] = useState(null);
+  const [responseState, setResponseState] = useState(null);
+  const [attempt, setAttempt] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [generationStep, setGenerationStep] = useState("");
   const [downloadError, setDownloadError] = useState("");
   const [downloadNotice, setDownloadNotice] = useState("");
-  const previewSequence = useRef(0);
-
-  const request = useMemo(
-    () => ({
-      rows,
-      contents,
-      includeReviewerNotes,
-      filters: inheritedFilters
-    }),
-    [rows, contents, includeReviewerNotes, inheritedFilters]
-  );
-  const rowOptions = useMemo(
-    () => rowOptionsForPreview(preview),
-    [preview]
-  );
+  const dialog = useRef(null);
+  const scrollArea = useRef(null);
+  const download = useRef(null);
+  const filters = override ?? inheritedFilters;
+  const request = JSON.stringify({ rows, contents, includeReviewerNotes, filters });
+  // Invalidate in render, including the debounce interval before the new fetch.
+  const key = `${attempt}:${request}`;
+  const current = previewForRequest(responseState, key);
+  const preview = current?.preview;
+  const previewLoading = !current;
+  const previewError = current?.error;
+  const rowOptions = useMemo(() => rowOptionsForPreview(preview), [preview]);
 
   useEffect(() => {
-    const sequence = previewSequence.current + 1;
-    previewSequence.current = sequence;
+    const node = dialog.current;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    node.showModal();
+    return () => {
+      download.current?.abort();
+      node.close();
+      document.body.style.overflow = previous;
+    };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
+    setResponseState(null);
+    setDownloadError("");
+    setDownloadNotice("");
+    setGenerationStep("");
     const timer = setTimeout(async () => {
-      setPreviewLoading(true);
-      setPreviewError("");
       try {
         const response = await fetch("/api/history/export/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request),
+          body: request,
+          cache: "no-store",
           signal: controller.signal
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok || !payload.ok) {
+        if (!response.ok || !payload.ok || !validPreview(payload.preview, request)) {
           throw new Error(payload.error || "Could not preview this export.");
         }
-        if (sequence === previewSequence.current) setPreview(payload.preview);
+        if (!controller.signal.aborted) setResponseState({ key, preview: payload.preview });
       } catch (error) {
-        if (error.name !== "AbortError" && sequence === previewSequence.current) {
-          setPreview(null);
-          setPreviewError(error.message || "Could not preview this export.");
-        }
-      } finally {
-        if (sequence === previewSequence.current) setPreviewLoading(false);
+        if (!controller.signal.aborted) setResponseState({ key, error: error.message || "Preview failed." });
       }
-    }, 350);
+    }, 250);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [request]);
+  }, [request, key]);
 
-  async function generate() {
+  const disabled = !preview || preview.blocking || !preview.logicalTests || generating;
+
+  async function startDownload(item = null) {
+    if (download.current || (item ? !item.downloadAvailable : disabled)) return;
+    const controller = new AbortController();
+    download.current = controller;
+    const { signal } = controller;
     setGenerating(true);
     setDownloadError("");
     setDownloadNotice("");
-    setGenerationStep("Preparing the selected logical tests");
-    const stageTimer = setTimeout(
-      () => setGenerationStep("Building the verified workbook"),
-      900
-    );
+    setGenerationStep(item ? "Retrieving team file" : "Preparing export");
+    const timeout = setTimeout(() => controller.abort(), 90000);
     try {
-      const response = await fetch("/api/history/export", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request)
-      });
+      const response = item
+        ? await fetch(`/api/history/export/${encodeURIComponent(item.exportId)}`, { cache: "no-store", signal })
+        : await fetch("/api/history/export", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: request,
+            signal
+          });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.error || "Could not create the export.");
+        throw new Error(payload.error || "Export unavailable.");
       }
-      setGenerationStep("Starting the download");
+      const audit = item ? item.fileName?.toLowerCase().endsWith(".zip") : contents === "workbook_audit";
       const blob = await response.blob();
-      const fileName =
-        parseDownloadName(response.headers.get("Content-Disposition")) ||
-        "YT_AB_Tests.xlsx";
-      downloadBlob(blob, fileName);
+      if (!(await validFile(blob, audit))) throw new Error("Invalid or empty export. No file downloaded.");
+      signal.throwIfAborted();
+      const fallback = audit ? "YT_AB_Tests_with_audit.zip" : "YT_AB_Tests.xlsx";
+      const name = parseDownloadName(response.headers.get("Content-Disposition")) || item?.fileName || "";
+      downloadBlob(blob, name.toLowerCase().endsWith(audit ? ".zip" : ".xlsx") ? name : fallback);
+      setGenerationStep("Download started");
       setDownloadNotice(response.headers.get("X-Export-Storage-Warning") || "");
-      await refreshRecent();
-      setGenerationStep("Downloaded");
+      if (!item) await refreshRecent(signal);
     } catch (error) {
-      setDownloadError(error.message || "Could not create the export.");
-      setGenerationStep("");
-    } finally {
-      clearTimeout(stageTimer);
-      setGenerating(false);
-    }
-  }
-
-  async function refreshRecent() {
-    try {
-      const response = await fetch("/api/history/export/status", {
-        cache: "no-store"
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (response.ok && payload.ok) onRecentChange(payload.recent || []);
-    } catch {
-      // The download succeeded; recent-export refresh is secondary.
-    }
-  }
-
-  async function downloadRecent(item) {
-    if (!item.downloadAvailable) return;
-    setDownloadError("");
-    try {
-      const response = await fetch(`/api/history/export/${item.exportId}`);
-      if (!response.ok) {
-        const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.error || "Stored export is unavailable.");
+      if (dialog.current) {
+        setDownloadError(signal.aborted ? "Download timed out. Check recent exports before retrying."
+          : error.message || "Download failed.");
+        setGenerationStep("");
       }
-      downloadBlob(await response.blob(), item.fileName);
-    } catch (error) {
-      setDownloadError(error.message || "Stored export is unavailable.");
+    } finally {
+      clearTimeout(timeout);
+      download.current = null;
+      if (dialog.current) setGenerating(false);
+    }
+  }
+
+  async function refreshRecent(signal) {
+    try {
+      const response = await fetch("/api/history/export/status", { cache: "no-store", signal });
+      const payload = await response.json();
+      if (!signal.aborted && response.ok && payload.ok) onRecentChange(payload.recent || []);
+    } catch {
+      // Refreshing the list must not turn a successful download into an error.
     }
   }
 
   function rerun(item) {
     const next = item.request || {};
-    onRerunFilters(next.filters || {});
+    setOverride(next.filters || {});
     setRows(next.rows || "all_completed");
     setContents(next.contents || "workbook");
-    setIncludeReviewerNotes(Boolean(next.includeReviewerNotes));
+    setIncludeReviewerNotes(false);
+    setAttempt((n) => n + 1);
+    scrollArea.current.scrollTop = 0;
   }
 
-  const disabled = previewLoading || preview?.blocking || !preview?.logicalTests || generating;
   function widenScope() {
-    setRows((current) => current === "current_view" ? "all_completed" : current);
-    onWidenScope?.();
+    setRows("everything");
+    setOverride({});
+    setIncludeReviewerNotes(false);
+    scrollArea.current.scrollTop = 0;
   }
 
   return (
-    <div className="history-export-layer" role="presentation">
-      <button
-        className="history-export-backdrop"
-        type="button"
-        aria-label="Close export drawer"
-        onClick={onClose}
-      />
-      <aside className="history-export-drawer" role="dialog" aria-modal="true" aria-labelledby="history-export-title">
+    <dialog ref={dialog} className="history-export-layer" aria-labelledby="history-export-title"
+      onCancel={(event) => { event.preventDefault(); if (!generating) onClose(); }}
+      onClick={(event) => { if (!generating && event.target === event.currentTarget) onClose(); }}>
+      <div className="history-export-drawer" aria-busy={generating}>
         <header className="history-export-header">
           <div>
             <p className="eyebrow">History export</p>
             <h2 id="history-export-title">Export tests</h2>
-            <p>Analysis-ready data with explicit evidence, quality, and denominators.</p>
           </div>
-          <button className="icon-button" type="button" onClick={onClose} title="Close export">
+          <button className="icon-button" type="button" disabled={generating} onClick={onClose} aria-label="Close export" title="Close export">
             <X size={18} />
           </button>
         </header>
 
-        <div className="history-export-scroll">
+        <div className="history-export-scroll" ref={scrollArea} inert={generating}>
           <section className="export-preview-panel" aria-live="polite">
             <div className="export-section-heading">
               <div>
@@ -223,7 +218,7 @@ export default function HistoryExportDrawer({
                 <strong>
                   {previewLoading
                     ? "Calculating scope"
-                    : scopeCountLabel(
+                    : previewError ? "Preview unavailable" : scopeCountLabel(
                       preview?.logicalTests,
                       preview?.fullPopulation?.logicalTests,
                       "logical tests"
@@ -245,6 +240,9 @@ export default function HistoryExportDrawer({
               <div className="export-inline-error">
                 <AlertCircle size={17} />
                 <span>{previewError}</span>
+                <button type="button" className="secondary-button compact-button" onClick={() => setAttempt((n) => n + 1)}>
+                  <RefreshCw size={14} /> Retry
+                </button>
               </div>
             ) : null}
             {!previewLoading && preview ? <PreviewMetrics preview={preview} /> : null}
@@ -256,7 +254,7 @@ export default function HistoryExportDrawer({
                 <ExportWarning
                   key={`${warning.level}-${warning.message}-${index}`}
                   warning={warning}
-                  onChangeScope={onChangeScope}
+                  onChangeScope={() => scrollArea.current.querySelector(".export-choice input:checked")?.focus()}
                   onWidenScope={widenScope}
                 />
               ))}
@@ -266,22 +264,23 @@ export default function HistoryExportDrawer({
           <section className="export-control-section">
             <div className="export-section-heading">
               <div>
-                <span>Inherited filters</span>
-                <strong>History filters only</strong>
+                <span>Filters</span>
+                <strong>{override ? "Export only" : "From History"}</strong>
               </div>
+              {override ? (
+                <button type="button" className="quiet-button compact-button"
+                  onClick={() => { setOverride(null); setIncludeReviewerNotes(false); }}>
+                  Restore History filters
+                </button>
+              ) : (
+                <button className="quiet-button compact-button" type="button" onClick={onChangeScope}>
+                  Edit filters
+                </button>
+              )}
             </div>
             <div className="export-filter-chips">
-              {filterChips(inheritedFilters).map((chip) => (
-                <span key={chip}>{chip}</span>
-              ))}
+              {filterChips(filters).map((chip) => <span key={chip}>{chip}</span>)}
             </div>
-            <details className="export-override-help">
-              <summary>Override filters</summary>
-              <p>The channel, outcome, type, and search filters are inherited. The Rows choice below controls the population independently.</p>
-              <button className="secondary-button compact-button" type="button" onClick={onChangeScope}>
-                Change History filters
-              </button>
-            </details>
           </section>
 
           <section className="export-control-section">
@@ -359,13 +358,13 @@ export default function HistoryExportDrawer({
                         type="button"
                         title={item.downloadAvailable ? "Download again" : "File was not stored"}
                         disabled={!item.downloadAvailable}
-                        onClick={() => downloadRecent(item)}
+                        onClick={() => startDownload(item)}
                       >
                         <Download size={16} />
                       </button>
                       <button className="quiet-button compact-button" type="button" onClick={() => rerun(item)}>
                         <RefreshCw size={14} />
-                        Re-run
+                        Reuse settings
                       </button>
                     </div>
                   </article>
@@ -380,20 +379,22 @@ export default function HistoryExportDrawer({
           </section>
         </div>
 
-        <footer className="history-export-footer">
+        <footer className="history-export-footer" aria-live="polite">
           <div>
-            <strong>{generationStep || `${actorName} will be recorded as creator`}</strong>
-            <span>{contents === "workbook_audit" ? "Downloads a ZIP with workbook and audit records." : "Downloads an Excel workbook."}</span>
+            <strong>{generationStep || (preview?.blocking ? "Review the blocking warning above" :
+              `${actorName} will be recorded as creator`)}</strong>
+            <span>{contents === "workbook_audit" ? "ZIP with audit records" : "Excel workbook"}
+              {includeReviewerNotes ? " · Reviewer notes included" : " · No reviewer notes"}</span>
             {downloadError ? <em>{downloadError}</em> : null}
             {downloadNotice ? <span className="export-storage-notice">{downloadNotice}</span> : null}
           </div>
-          <button className="primary-button" type="button" disabled={disabled} onClick={generate}>
+          <button className="primary-button" type="button" disabled={disabled} onClick={() => startDownload()}>
             {generating ? <RefreshCw className="spin" size={17} /> : <Download size={17} />}
-            {generating ? "Creating export" : preview?.blocking ? "Resolve warning first" : "Download export"}
+            {generating ? "Please wait" : preview?.blocking ? "Export blocked" : "Download export"}
           </button>
         </footer>
-      </aside>
-    </div>
+      </div>
+    </dialog>
   );
 }
 
@@ -417,7 +418,7 @@ function PreviewMetrics({ preview }) {
           <em>{shareRate} of all share-bearing tests</em>
         </div>
         <div><span>Actions</span><strong>{preview.actions}</strong><em>review decisions</em></div>
-        <div><span>Signals</span><strong>{preview.signals}</strong><em>finish evidence</em></div>
+        <div><span>Signals</span><strong>{preview.signals}</strong><em>raw records, including inactive</em></div>
         <div><span>Date span</span><strong>{formatSpan(preview.dateSpan)}</strong><em>available evidence</em></div>
       </div>
       <div className="export-denominator-summary">
@@ -459,13 +460,13 @@ function CoverageList({ title, rows = [] }) {
   return (
     <div>
       <strong>{title}</strong>
-      {(rows || []).slice(0, 6).map((row) => (
+      {(rows || []).map((row) => (
         <span key={`${title}-${row.dimension}`}>
           {row.dimension}
           <em>{row.strictSharesN}/{row.eligibleN} strict shares</em>
         </span>
       ))}
-      {!rows.length ? <span>No eligible rows</span> : null}
+      {!rows?.length ? <span>No eligible rows</span> : null}
     </div>
   );
 }
@@ -506,17 +507,29 @@ function ExportWarning({ warning, onChangeScope, onWidenScope }) {
 }
 
 function rowOptionsForPreview(preview) {
-  const full = preview?.fullPopulation?.logicalTests;
-  const actionOnly = preview?.rowScopes?.current_view?.logicalTests;
   return ROW_OPTIONS.map((option) => {
-    if (option.value !== "current_view" || !Number.isFinite(full) || !Number.isFinite(actionOnly)) {
-      return option;
-    }
-    return {
-      ...option,
-      title: `Tests with reviewer actions only (${formatCount(actionOnly)} of ${formatCount(full)})`
-    };
+    const count = preview?.rowScopes?.[option.value]?.logicalTests;
+    return Number.isFinite(count) ? { ...option, count: formatCount(count) } : option;
   });
+}
+
+function previewForRequest(state, key) {
+  return state?.key === key ? state : null;
+}
+
+function validPreview(preview, request) {
+  const options = JSON.parse(request);
+  return Number.isSafeInteger(preview?.logicalTests) && preview.logicalTests >= 0 &&
+    typeof preview.blocking === "boolean" && preview.rows === options.rows &&
+    preview.contents === options.contents;
+}
+
+async function validFile(blob, audit) {
+  const type = blob.type.split(";")[0];
+  const expected = audit ? "application/zip" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  if (type && type !== expected && type !== "application/octet-stream") return false;
+  const bytes = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  return bytes[0] === 80 && bytes[1] === 75 && bytes[2] === 3 && bytes[3] === 4;
 }
 
 function scopeCountLabel(value, full, unit) {
@@ -546,6 +559,7 @@ function ChoiceCard({ option, selected, onSelect, name }) {
       <Icon size={18} />
       <span>
         <strong>{option.title}</strong>
+        {name === "history-export-rows" ? <b>{option.count ?? "..."}</b> : null}
         <em>{option.description}</em>
       </span>
     </label>

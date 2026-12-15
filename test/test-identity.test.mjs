@@ -3,9 +3,11 @@ import test from "node:test";
 import {
   dedupeIdentityAliasesForPersistence,
   identityAliases,
+  naturalRunKey,
   resolvePersistedTestId,
   testContentHash
 } from "../lib/test-identity.mjs";
+import { makeTestRunId } from "../lib/domain.mjs";
 
 function baseRecord(overrides = {}) {
   return {
@@ -20,6 +22,28 @@ function baseRecord(overrides = {}) {
     ...overrides
   };
 }
+
+test("a new dated retest in the same row does not inherit the prior owner's ID", () => {
+  for (const externalTabId of ["", "0", "101"]) {
+    const old = baseRecord({ externalTabId });
+    const aliases = identityAliases(old);
+    const record = baseRecord({ externalTabId, startDate: "2026-07-20", options: { A: "New", B: "Other" } });
+    const result = resolvePersistedTestId({
+      record, aliasToTestId: new Map(aliases.map((alias) => [alias, "old"])),
+      aliasTargets: new Map(aliases.map((alias) => [alias, { ...old, contentHash: testContentHash(old) }])),
+      createId: () => "new"
+    });
+    assert.equal(result.testId, "new");
+  }
+});
+
+test("renaming a stable tab keeps both run keys and location alias; replacing its gid does not", () => {
+  const old = baseRecord({ externalTabId: "0" });
+  for (const key of [naturalRunKey, makeTestRunId, (row) => identityAliases(row)[0]]) {
+    assert.equal(key(old), key({ ...old, sheetName: "Renamed" }));
+    assert.notEqual(key(old), key({ ...old, externalTabId: "1" }));
+  }
+});
 
 test("editing an option title does not change a persisted test ID", () => {
   const initial = baseRecord();

@@ -1,34 +1,27 @@
 import { runScan } from "@/lib/scanner.js";
-import { sendEmailDigest, sendSlackDigest } from "@/lib/notifications.js";
-import { errorJson, json } from "@/lib/http.js";
+import { sendDigestBatch } from "@/lib/notifications.js";
+import { ensureSchema, getSql } from "@/lib/db.js";
+import { json } from "@/lib/http.js";
+import { scheduledDigest } from "./schedule.mjs";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
+export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   try {
     const secret = process.env.CRON_SECRET || "";
-    if (!secret) {
+    if (!secret.trim()) {
       return json({ ok: false, error: "CRON_SECRET is not configured." }, { status: 503 });
     }
     const auth = request.headers.get("authorization") || "";
     if (auth !== `Bearer ${secret}`) {
       return json({ ok: false, error: "Unauthorized cron request." }, { status: 401 });
     }
-    const scan = await runScan({ actorName: "vercel-cron" });
-    const [slack, email] = await Promise.allSettled([sendSlackDigest(), sendEmailDigest()]);
-    return json({
-      ...scan,
-      notifications: {
-        slack: settledResult(slack),
-        email: settledResult(email)
-      }
-    });
-  } catch (error) {
-    return errorJson(error);
+    await ensureSchema();
+    const result = await scheduledDigest({ sql: getSql(), runScan, sendDigestBatch });
+    return json(result, { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } });
+  } catch {
+    return json({ ok: false, error: "Scheduled scan receipt unavailable." }, { status: 503 });
   }
-}
-
-function settledResult(result) {
-  if (result.status === "fulfilled") return result.value;
-  return { ok: false, error: result.reason?.message || "Notification delivery failed." };
 }

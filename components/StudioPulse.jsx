@@ -1,0 +1,110 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { Activity, ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Clock3, Inbox, Radio, ScanEye } from "lucide-react";
+import { canonicalChannelName } from "@/lib/channels.mjs";
+import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
+
+function Count({value}) {
+  const last = useRef(0);
+  const span = useRef(null);
+  useEffect(() => {
+    const node = span.current;
+    const start = performance.now();
+    const from = last.current;
+    let frame;
+    function draw(t) {
+      const progress = Math.min(1, Math.max(0, (t-start)/520));
+      last.current = Math.round(from + (value-from)*(1-(1-progress)**3));
+      node.textContent = String(last.current);
+      if (progress < 1) frame = requestAnimationFrame(draw);
+    }
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      node.textContent = String(value);
+      last.current = value;
+    } else draw(start);
+    return () => cancelAnimationFrame(frame);
+  }, [value]);
+  return <strong ref={span} aria-hidden="true">{value}</strong>;
+}
+
+export function ReviewMetrics({channel, runs, selected, select, loading}) {
+  const metrics = [
+    ["actionable", "Ready to review", CheckCircle2, "green", r => ["confirmed_finished","action_conflict"].includes(r.queueStatus)],
+    ["studio_inbox", "Studio only", Inbox, "blue", r => r.unregistered || ["studio_signal","app_registry"].includes(r.sourceKind)],
+    ["observed", "Observed changes", ScanEye, "muted", r => r.queueStatus === "applied_change_observed"],
+    ["past_due_check", "Manual checks", Clock3, "amber", r => r.queueStatus === "past_due_check"],
+    ["monitoring", "Monitoring", Radio, "muted", r => ["watching","uncovered"].includes(r.queueStatus)]
+  ];
+  const counts = metrics.map(([, , , , include]) => runs.filter(include).length);
+  return <div className="pulse-metrics" aria-label="Queue views">
+    {metrics.map(([id, name, Icon, tone], i) => (
+      <button key={id} aria-pressed={selected === id} style={{"--tone":"var(--"+tone+")"}}
+        disabled={loading} aria-label={name + ": " + counts[i]} onClick={() => select(id)}>
+        <span><Icon size={16} />{name}</span>
+        {loading ? <span className="count-wait"/> : <Count value={counts[i]} />}
+      </button>
+    ))}
+    <a href={`/review?channel=${encodeURIComponent(channel || "all")}`} className="pulse-review">Review session <ArrowRight size={16} /></a>
+  </div>;
+}
+
+function time(value) {
+  return new Date(value).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
+}
+
+export function StudioPulse({devices, channels, watchers, loading, type = "all"}) {
+  const [open, setOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = setInterval(() => setNow(Date.now()), 60000);
+    return () => clearInterval(interval);
+  }, []);
+  const latest = coverageReceipts(devices, now);
+  const rows = channels.map(channel => {
+    const watcher = watchers.find(w => canonicalChannelName(w.label) === canonicalChannelName(channel));
+    const id = watcher?.channelId || watcher?.url?.match(/channel\/([^/?#]+)/)?.[1];
+    const receipt = channelProof(latest, channel, id, type);
+    // Bucket actual hours, not the last N requests. Missing periods stay blank.
+    const history = Array(24).fill(null);
+    for (const device of devices) {
+      for (const r of device.scanHistory || []) {
+        if (id ? r.expectedChannelId !== id : r.channel !== channel) continue;
+        if (r.scope?.testType && r.scope.testType !== "all" && r.scope.testType !== type) continue;
+        const date = Date.parse(r.checkedAt);
+        const index = 23 - Math.floor((now - date)/3600000);
+        if (!Number.isFinite(date) || index < 0 || index > 23) continue;
+        if (!history[index] || Date.parse(history[index].checkedAt) < date) history[index] = r;
+      }
+    }
+    const label = receipt?.committed ? receipt.readMethod === "empty" ? "Verified empty" : "Verified"
+      : receipt?.deferred ? "Delivery pending" : receipt?.error || "No recent read";
+    return {channel,receipt,history,label};
+  });
+  const verified = rows.filter(r => r.receipt?.committed).length;
+  return <section className="studio-pulse">
+    <button aria-expanded={open} onClick={() => setOpen(v=>!v)} className="pulse-toggle">
+      <span><Activity size={17}/>Studio coverage</span>
+      <b>{loading ? "Checking" : rows.length ? verified + " of " + rows.length + " verified" : "Setup needed"}</b>
+      <span className="receipt-tags">{rows.map(({channel,receipt,label}) =>
+        <span key={channel} className={receipt?.committed ? "verified" : ""} title={label}>
+          {receipt?.committed ? <CheckCircle2 size={14}/> : <CircleAlert size={14}/>}
+          {channel}{receipt?.checkedAt && <small>{time(receipt.checkedAt)}</small>}
+        </span>)}</span>
+      <ChevronDown size={16}/>
+    </button>
+    {open && <div className="pulse-detail">
+      <table><thead><tr><th>Channel</th><th>Last 24 hours</th><th>Latest read</th><th>New</th><th>Seen</th><th>Pending</th></tr></thead>
+      <tbody>{rows.map(({channel,receipt:r,history,label}) => <tr key={channel}>
+        <th>{channel}</th>
+        <td><div className="read-history" aria-label={history.filter(h=>h?.committed).length+" hours with verified reads"}>
+          {history.map((h,i) => <i key={i} className={!h ? "idle" : h.committed ? "verified" : "incomplete"}
+            style={{"--slot":i}} title={h ? time(h.checkedAt)+" · "+(h.error || h.status) : "No recorded read"}/>)}
+        </div></td>
+        <td>{label}{r && " · "+time(r.checkedAt)}</td>
+        <td>{r?.accepted ?? "-"}</td><td>{r?.duplicate ?? "-"}</td><td>{r?.deferred ?? "-"}</td>
+      </tr>)}</tbody></table>
+      <a href="/extension">Manage Studio channels <ArrowRight size={14}/></a>
+    </div>}
+  </section>;
+}

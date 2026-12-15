@@ -5,6 +5,7 @@ import {
   classifySheetResult,
   classifyStudioResult,
   highestShareDescription,
+  hasConflictingStudioResults,
   projectCanonicalResult,
   RESULT_VALUES,
   resultDisplayLabel
@@ -41,6 +42,29 @@ test("versioned results preserve a non-null inconclusive detail contract", () =>
   assert.equal(inconclusive.inconclusiveReasonEvidence, "studio_explicit");
   assert.equal(performedSame.inconclusiveReason, "");
   assert.equal(performedSame.inconclusiveReasonEvidence, "");
+});
+
+test("current Studio evidence overrides stale projections, not explicit conflicts", () => {
+  const cached = { result: "performed_same", resultEvidence: "sheet_explicit", resultSemanticsVersion: "2.0" };
+  const event = { finishEventSource: "studio_bell", finishEventText: "A/B test inconclusive Example: The test completed with no winner" };
+  assert.equal(projectCanonicalResult({ ...cached, ...event }).result, "inconclusive");
+  assert.equal(projectCanonicalResult({ ...cached, ...event, finishEventStatus: "superseded" }).result, "performed_same");
+  assert.equal(projectCanonicalResult({ ...cached, ...event, studioConflict: true }).result, "unknown");
+});
+
+test("Studio outcomes and winner variants conflict only on current evidence", () => {
+  const one = { result: "winner", resultEvidence: "studio_explicit", explicitWinnerVariant: "A" };
+  const other = { ...one, explicitWinnerVariant: "B" };
+  assert.equal(hasConflictingStudioResults([one, other]), true);
+  assert.equal(hasConflictingStudioResults([one, { ...other, processingStatus: "superseded" }]), false);
+  assert.equal(hasConflictingStudioResults([one, { ...other, source: "metadata" }]), false);
+  assert.equal(hasConflictingStudioResults([one, { rawText: "A/B test inconclusive Example" }]), true);
+});
+
+test("notification titles cannot supply a result or winning variant", () => {
+  const winner = classifyStudioResult("A/B test won Why Option B Is Different: We updated your video to use the winner");
+  assert.equal(winner.explicitWinnerVariant, "");
+  assert.equal(classifyStudioResult("A/B test inconclusive Option B Won: The test completed with no winner").result, "inconclusive");
 });
 
 test("numeric shares never become a YouTube winner", () => {

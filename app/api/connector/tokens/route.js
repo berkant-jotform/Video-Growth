@@ -1,4 +1,4 @@
-import { requireSession } from "@/lib/auth.js";
+import { requireAdmin } from "@/lib/auth.js";
 import {
   createConnectorDeviceToken,
   listConnectorDeviceTokens,
@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 
 export async function GET() {
   try {
-    await requireSession();
+    await requireAdmin();
     return json({ ok: true, tokens: await listConnectorDeviceTokens() });
   } catch (error) {
     return errorJson(error);
@@ -19,7 +19,7 @@ export async function GET() {
 
 export async function POST(request) {
   try {
-    const session = await requireSession();
+    const session = await requireAdmin();
     const body = await request.json().catch(() => ({}));
     const label = String(body.label || "").trim();
     if (!label) throw badRequest("Enter a browser or teammate name for this extension.");
@@ -32,7 +32,7 @@ export async function POST(request) {
 
 export async function DELETE(request) {
   try {
-    await requireSession();
+    await requireAdmin();
     const body = await request.json().catch(() => ({}));
     const tokenId = String(body.tokenId || "").trim();
     if (!tokenId) throw badRequest("Missing extension token ID.");

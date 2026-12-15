@@ -7,14 +7,20 @@ export const runtime = "nodejs";
 export async function POST(request) {
   try {
     const session = await requireSession();
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") throw badRequest("Invalid undo request.");
     const actionId = String(body.actionId || "").trim();
     const resolutionId = String(body.resolutionId || "").trim();
-    if (!actionId && !resolutionId) throw badRequest("Missing actionId or resolutionId.");
+    if (Boolean(actionId) === Boolean(resolutionId)) throw badRequest("Specify one actionId or resolutionId.");
+    const undoToken = typeof body.undoToken === "string" ? body.undoToken : "";
+    if (!undoToken) throw badRequest("Missing undo token.");
     const result = resolutionId
-      ? await undoReviewResolution({ resolutionId, actorName: session.actorName })
-      : await undoTestAction({ actionId, actorName: session.actorName });
-    return json({ ok: true, ...result });
+      ? await undoReviewResolution({ resolutionId, actorName: session.actorName, undoToken })
+      : await undoTestAction({ actionId, actorName: session.actorName, undoToken });
+    return json({
+      ok: true, ...result,
+      testRunId: result.targetType === "finish_event" ? `finish_event:${result.targetId}` : result.testRunId || result.targetId
+    });
   } catch (error) {
     return errorJson(error);
   }

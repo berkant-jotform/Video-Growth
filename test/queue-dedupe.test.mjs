@@ -62,7 +62,7 @@ test("keeps the most actionable duplicate as the visible card", () => {
   assert.equal(result[0].finishEventId, "event-1");
 });
 
-test("collapses repeated app-managed Studio signals for the same video", () => {
+test("keeps distinct registry finish events for the same video visible", () => {
   const result = dedupeQueueRuns([
     {
       ...base,
@@ -88,9 +88,20 @@ test("collapses repeated app-managed Studio signals for the same video", () => {
       finishEventAt: "2026-07-10T12:00:00Z"
     }
   ]);
-  assert.equal(result.length, 1);
-  assert.equal(result[0].duplicateCount, 1);
-  assert.equal(result[0].possibleRetest, false);
+  assert.deepEqual(result.map((row) => row.finishEventId), ["event-old", "event-new"]);
+  assert.ok(result.every((row) => !row.possibleRetest && !row.duplicateCount));
+});
+
+test("registry dedupe requires shared occurrence evidence and compatible identities", () => {
+  const app = { ...base, sourceKind: "app_registry", testRunId: "first" };
+  const other = { ...app, testRunId: "second" };
+  assert.equal(dedupeQueueRuns([app, other]).length, 2);
+  const same = { occurrenceId: "bell-1", finishEventId: "one", testId: "test-one" };
+  for (const change of [{ occurrenceId: "bell-2" }, { testId: "test-two" },
+    { finishEventId: "two" }, { videoId: "other" }, { testType: "thumbnail" }]) {
+    assert.equal(dedupeQueueRuns([{ ...app, ...same }, { ...other, ...same, ...change }]).length, 2);
+  }
+  assert.equal(dedupeQueueRuns([{ ...app, ...same }, { ...other, ...same }]).length, 1);
 });
 
 test("app-managed signals do not make a sheet run look like a retest", () => {
@@ -116,6 +127,7 @@ test("merges a title-only app signal after YouTube later resolves its video ID",
     {
       ...base,
       testRunId: "title-only",
+      finishEventId: "shared",
       videoId: "",
       videoTitle: "Introducing Jotform AI App Builder",
       channel: "Jotform",
@@ -126,6 +138,7 @@ test("merges a title-only app signal after YouTube later resolves its video ID",
     {
       ...base,
       testRunId: "resolved",
+      finishEventId: "shared",
       videoId: "resolved-video",
       videoTitle: "Introducing Jotform AI App Builder",
       channel: "Jotform",
@@ -144,6 +157,7 @@ test("merges app signals when current YouTube metadata improves the stored title
     {
       ...base,
       testRunId: "resolved",
+      finishEventId: "shared",
       videoId: "resolved-video",
       videoTitle: "Enterprise Newsletter: June 2026 | Announcing Jotform AI App Builder",
       currentYoutubeTitle: "June 2026 | Announcing Jotform AI App Builder",
@@ -155,6 +169,7 @@ test("merges app signals when current YouTube metadata improves the stored title
     {
       ...base,
       testRunId: "legacy-title",
+      finishEventId: "shared",
       videoId: "",
       videoTitle: "Enterprise Newsletter: June 2026 | Announcing Jotform AI App Builder",
       currentYoutubeTitle: "",
@@ -168,7 +183,7 @@ test("merges app signals when current YouTube metadata improves the stored title
   assert.equal(result[0].possibleRetest, false);
 });
 
-test("does not let a stale hidden channel ID prevent an exact unknown-source merge", () => {
+test("never merges conflicting channel IDs even with shared registry evidence", () => {
   const title = "Enterprise Newsletter: June 2026 | Announcing Jotform AI App Builder";
   const result = dedupeQueueRuns([
     {
@@ -179,6 +194,7 @@ test("does not let a stale hidden channel ID prevent an exact unknown-source mer
       currentYoutubeTitle: title,
       channel: "Jotform",
       youtubeChannelId: "actual-channel",
+      finishEventId: "shared",
       sourceKind: "app_registry",
       startDate: "",
       optionFingerprint: ""
@@ -191,11 +207,12 @@ test("does not let a stale hidden channel ID prevent an exact unknown-source mer
       currentYoutubeTitle: title,
       channel: "Unknown source",
       youtubeChannelId: "stale-watcher-id",
+      finishEventId: "shared",
       sourceKind: "app_registry",
       startDate: "",
       optionFingerprint: ""
     }
   ]);
-  assert.equal(result.length, 1);
+  assert.equal(result.length, 2);
   assert.equal(result[0].videoId, "resolved-video");
 });

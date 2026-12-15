@@ -28,14 +28,14 @@ const BOOTSTRAP_ITEMS = [
     label: "Shared Password Gate",
     env: "APP_SHARED_PASSWORD_HASH",
     required: false,
-    fix: "Optional. Set this only if you want a shared password. Without it, reviewers enter initials only."
+    fix: "Optional for legacy access. The shared password is ignored when team accounts are enabled."
   },
   {
     key: "sessionSecret",
     label: "Session Secret",
     env: "SESSION_SECRET",
     required: false,
-    fix: "Optional. Leave empty for initials-only access. Set a private random value to sign cookies; initials still do not verify identity."
+    fix: "Required for verified team accounts. Signing a cookie alone does not verify initials."
   }
 ];
 
@@ -85,6 +85,21 @@ DATABASE_URL=
 APP_SHARED_PASSWORD_HASH=`;
 
 export default function SettingsPage({ session }) {
+  if (session?.accessMode === "team" && session.role !== "admin") {
+    return (
+      <AppShell session={session} active="settings">
+        <main className="workspace settings-workspace">
+          <h2>Administrator access required</h2>
+          <p className="muted">Signed in as {session.actorName}, verified reviewer.</p>
+          <a href="/">Return to Detector</a>
+        </main>
+      </AppShell>
+    );
+  }
+  return <WorkspaceSettings session={session} />;
+}
+
+function WorkspaceSettings({ session }) {
   const [config, setConfig] = useState(null);
   const [form, setForm] = useState({});
   const [savedForm, setSavedForm] = useState({});
@@ -174,9 +189,15 @@ export default function SettingsPage({ session }) {
       <main className="workspace settings-grid settings-workspace">
         <section className="settings-panel full-width settings-command-header">
           <div className="settings-command-copy">
-            <p className="eyebrow">Workspace settings</p>
-            <h2>Configure once, then scan from Detector</h2>
-            <p className="muted">Everyday scanning stays on the Detector page. This page is only for data sources, YouTube access, and team setup.</p>
+            <p className="eyebrow">Manage</p>
+            <h2>Workspace settings</h2>
+            {session?.verified ? (
+              <p className="muted" role="status">Verified administrator: {session.actorName}</p>
+            ) : (
+              <p className="form-error" role="status">
+                {session?.accessMode === "shared" ? "Shared password." : "Initials-only access."} Reviewer names are unverified. All signed-in users can change settings and manage browser access.
+              </p>
+            )}
           </div>
           <div className="settings-readiness-meter" aria-label={`${readyCount} of 3 essential connections ready`}>
             <div>
@@ -340,7 +361,7 @@ export default function SettingsPage({ session }) {
               </label>
             </fieldset>
             <div className="readiness-list">
-              {BOOTSTRAP_ITEMS.map((item) => (
+              {BOOTSTRAP_ITEMS.filter((item) => !session?.verified || item.key !== "sharedPassword").map((item) => (
                 <SetupRow
                   key={item.key}
                   item={item}

@@ -10,6 +10,8 @@ import {
   extractAccessibleFinishEventsFromScan,
   extractFinishNotificationSnippets,
   finishEventHash,
+  eventOccurrenceWindow,
+  isStudioFinishEvidence,
   isLikelyFinishNotification,
   isPromotableStudioFinishEvent,
   matchFinishEventToRun,
@@ -193,7 +195,7 @@ test("synthetic notification IDs preserve later retests on the same video", () =
   const noAgeRepeat = finishEventHash({ ...base, observedAt: "2026-08-02T12:00:00.000Z", notificationAge: { label: "", days: null } });
   assert.equal(first, repeat);
   assert.notEqual(first, laterRetest);
-  assert.equal(noAgeFirst, noAgeRepeat);
+  assert.notEqual(noAgeFirst, noAgeRepeat);
 });
 
 test("does not promote truncated Studio fragments without a resolved identity", () => {
@@ -329,7 +331,7 @@ test("does not replace an exact video-id match", () => {
   assert.equal(aligned.videoId, "exact-video");
 });
 
-test("exact notification title beats a contaminated page video ID with only a prefix match", () => {
+test("conflicting page video and exact notification title require manual review", () => {
   const event = {
     videoId: "july-newsletter",
     videoTitle: "Announcing Website Widgets",
@@ -362,9 +364,10 @@ test("exact notification title beats a contaminated page video ID with only a pr
     }
   ]);
 
-  assert.equal(match.run.testRunId, "widgets-run");
-  assert.match(match.matchedConfidence, /^title_after_video_id_conflict:exact_title/);
-  assert.equal(alignFinishEventToMatchedRun(event, match).videoId, "widgets-video");
+  assert.equal(match.run, null);
+  assert.equal(match.matchedConfidence, "video_id_title_conflict");
+  assert.equal(match.unregistered, true);
+  assert.equal(alignFinishEventToMatchedRun(event, match).videoId, event.videoId);
 });
 
 test("does not guess between duplicate exact-title alternatives for a contaminated page video ID", () => {
@@ -398,8 +401,8 @@ test("does not guess between duplicate exact-title alternatives for a contaminat
     }
   ]);
 
-  assert.equal(match.run.testRunId, "open-page-run");
-  assert.equal(match.matchedConfidence, "video_id");
+  assert.equal(match.run, null);
+  assert.equal(match.matchedConfidence, "video_id_title_conflict");
 });
 
 test("does not move a contaminated page ID to an exact title on another channel", () => {
@@ -685,7 +688,7 @@ test("recovers canonical finish signals from hidden Studio accessibility labels"
   assert.equal(events[0].source, "studio_accessibility_label");
 });
 
-test("collapses duplicate unmatched signals and rejects navigation-text contamination", () => {
+test("retains unmatched signals lacking shared identity and rejects navigation-text contamination", () => {
   const result = consolidateUnmatchedFinishEvents([
     {
       eventId: "unknown-copy",
@@ -712,9 +715,8 @@ test("collapses duplicate unmatched signals and rejects navigation-text contamin
       observedAt: "2026-07-10T08:00:00Z"
     }
   ]);
-  assert.equal(result.events.length, 1);
-  assert.equal(result.events[0].eventId, "known-copy");
-  assert.deepEqual(result.duplicateIds, ["unknown-copy"]);
+  assert.deepEqual(result.events.map((event) => event.eventId), ["known-copy", "unknown-copy"]);
+  assert.deepEqual(result.duplicateIds, []);
   assert.deepEqual(result.rejectedIds, ["navigation-noise"]);
 });
 
@@ -726,12 +728,12 @@ test("keeps same-title unmatched signals separate across known channel IDs", () 
   assert.equal(result.events.length, 2);
 });
 
-test("infers a missing legacy channel ID from the same extension event batch", () => {
+test("never borrows a channel ID from another event observed in the same second", () => {
   const result = consolidateUnmatchedFinishEvents([
     { eventId: "missing", source: "studio_bell", observedAt: "2026-06-30T06:02:04.745Z", videoTitle: "Why AI Is Like GPS for Life", rawText: "A/B test performed well for all Why AI Is Like GPS for Life: Results with very similar performance", detectedOutcome: "no_clear" },
     { eventId: "known", source: "studio_bell", observedAt: "2026-06-30T06:02:04.750Z", channelId: "UCIkU9Fe0OccRmqBMXRm1Q7A", videoTitle: "How ChatGPT Workspace Agents Work", rawText: "A/B test performed well for all How ChatGPT Workspace Agents Work: Results with very similar performance", detectedOutcome: "no_clear" }
   ]);
-  assert.equal(result.events.find((event) => event.eventId === "missing").channelId, "UCIkU9Fe0OccRmqBMXRm1Q7A");
+  assert.equal(result.events.find((event) => event.eventId === "missing").channelId, undefined);
 });
 
 test("does not fuzzy-match a long notification through one generic shared token", () => {
@@ -789,7 +791,8 @@ test("matches finish events by video ID first", () => {
     { testRunId: "one", videoId: "111111", channel: "Jotform", videoTitle: "Old title" },
     { testRunId: "two", videoId: "222222", channel: "AI Agents", videoTitle: "Agent title" }
   ];
-  const match = matchFinishEventToRun({ videoId: "222222", channel: "Wrong channel", rawText: "" }, activeRuns);
+  assert.equal(matchFinishEventToRun({ videoId: "222222", channel: "Wrong channel" }, activeRuns).run, null);
+  const match = matchFinishEventToRun({ videoId: "222222", channel: "AI Agents" }, activeRuns);
   assert.equal(match.run.testRunId, "two");
   assert.equal(match.matchedConfidence, "video_id");
 });
@@ -815,8 +818,9 @@ test("rejects video ID match when notification title clearly belongs to another 
     rawText: "A/B test won How to Configure Zoom Settings & AI Companion: We updated your video to use the winner"
   });
   const match = matchFinishEventToRun(event, activeRuns);
-  assert.equal(match.run.testRunId, "zoom-run");
-  assert.match(match.matchedConfidence, /^title_after_video_id_conflict:/);
+  assert.equal(match.run, null);
+  assert.equal(match.matchedConfidence, "video_id_title_conflict");
+  assert.equal(match.unregistered, true);
 });
 
 test("keeps video ID match when notification title matches the same video", () => {
@@ -877,7 +881,7 @@ test("matches current Studio A/B notification wording by extracted video title",
   assert.equal(match.matchedConfidence, "title_channel");
 });
 
-test("keeps exact notification title matches lower confidence across channel name variants", () => {
+test("keeps cross-channel title matches for review only", () => {
   const activeRuns = [
     {
       testRunId: "jotform-apps-run",
@@ -891,8 +895,8 @@ test("keeps exact notification title matches lower confidence across channel nam
     rawText: "A/B test performed well for all Introducing Jotform AI App Builder: Results with very similar performance"
   });
   const match = matchFinishEventToRun(event, activeRuns);
-  assert.equal(match.run.testRunId, "jotform-apps-run");
-  assert.equal(match.matchedConfidence, "title_channel_variant");
+  assert.equal(match.run, null);
+  assert.equal(match.unregistered, true);
 });
 
 test("matches exact titles across known Jotform family channel aliases", () => {
@@ -978,7 +982,7 @@ test("never suggests a sheet row with a different known YouTube video ID", () =>
   assert.equal(explainUnmatchedFinishEvent(event, suggestions), "No sheet row has this YouTube video ID.");
 });
 
-test("matches close Studio notification titles by token overlap", () => {
+test("token overlap suggests a possible title but cannot confirm a named test", () => {
   const activeRuns = [
     {
       testRunId: "workspace-agents",
@@ -992,8 +996,229 @@ test("matches close Studio notification titles by token overlap", () => {
     rawText: "A/B test performed well for all How ChatGPT Workspace Agents Work: Results with very similar performance"
   });
   const match = matchFinishEventToRun(event, activeRuns);
-  assert.equal(match.run.testRunId, "workspace-agents");
-  assert.equal(match.matchedConfidence, "fuzzy_title_channel");
+  assert.equal(match.run, null);
+  assert.equal(match.unregistered, true);
+  assert.equal(suggestFinishEventMatches(event, activeRuns)[0].testRunId, "workspace-agents");
+});
+
+const novemberBell = {
+  source: "studio_bell",
+  videoId: "video",
+  rawText: "A/B test inconclusive Example Tutorial: The test completed with no winner",
+  channelId: "UCchannel123456",
+  observedAt: "2026-11-24T08:00:00Z",
+  notificationAge: { days: 0, label: "23 hours ago" }
+};
+const novemberRun = {
+  testRunId: "november",
+  videoId: "video",
+  videoTitle: "Example Tutorial",
+  testType: "title",
+  youtubeChannelId: novemberBell.channelId,
+  startDate: new Date("2026-11-15T00:00:00Z"),
+  finishDate: "2026-11-23"
+};
+
+test("relative ages use the label, preserve uncertainty and never manufacture now", () => {
+  assert.deepEqual(eventOccurrenceWindow(novemberBell), {
+    earliest: "2026-11-23T08:00:00.001Z",
+    latest: "2026-11-23T09:00:00.000Z",
+    precision: "estimated"
+  });
+  assert.equal(parseNotificationAge({ days: 0, label: "52 minutes ago" }).milliseconds, 3120000);
+  assert.equal(parseNotificationAge('{"label":"1 week ago","days":0}').milliseconds, 604800000);
+  assert.equal(resolveEventOccurredAt({}), "");
+  assert.equal(resolveEventOccurredAt({ observedAt: novemberBell.observedAt }), "");
+  assert.equal(resolveEventOccurredAt({ notificationAge: "1 day ago" }), "");
+  assert.equal(parseStudioNotification({}).occurredAt, "");
+  const exact = eventOccurrenceWindow({ ...novemberBell, occurredAt: "2026-11-23T08:33:00Z", occurrencePrecision: "exact" });
+  assert.equal(exact.precision, "exact");
+  assert.equal(exact.earliest, exact.latest);
+});
+
+test("a November bell cannot select a December retest by video or title", () => {
+  const december = { ...novemberRun, testRunId: "december", startDate: "2026-12-10", finishDate: "" };
+  for (const videoId of ["video", ""]) {
+    const bell = { ...novemberBell, videoId };
+    assert.equal(matchFinishEventToRun(bell, [december, novemberRun]).run, novemberRun);
+    assert.equal(matchFinishEventToRun(bell, [december]).run, null);
+    assert.equal(matchFinishEventToRun(bell, [december]).unregistered, true);
+    assert.deepEqual(suggestFinishEventMatches(bell, [december]), []);
+  }
+  assert.equal(matchFinishEventToRun({ ...novemberBell, notificationAge: null }, [novemberRun]).run, null);
+  assert.equal(matchFinishEventToRun(novemberBell, [{ ...novemberRun, finishDate: "2026-11-22" }]).run, null);
+});
+
+test("rounded time crossing a retest boundary is ambiguous even if the point estimate is unique", () => {
+  const next = { ...novemberRun, testRunId: "next", startDate: "2026-11-24", finishDate: "" };
+  const event = { ...novemberBell, observedAt: "2026-11-25T12:00:00Z", notificationAge: "1 day ago" };
+  for (const runs of [[novemberRun, next], [next, novemberRun]]) {
+    const match = matchFinishEventToRun(event, runs);
+    assert.equal(match.run, null);
+    assert.equal(match.ambiguous, true);
+    assert.equal(match.unregistered, true);
+    assert.deepEqual(match.candidateTestRunIds, ["next", "november"]);
+  }
+});
+
+test("only explicit type distinguishes overlapping tests, not sheet order or title wording", () => {
+  const thumb = { ...novemberRun, testRunId: "thumb", testType: "thumbnail" };
+  const runs = [thumb, novemberRun];
+  assert.equal(matchFinishEventToRun(novemberBell, runs).ambiguous, true);
+  const explicit = parseStudioNotification({ ...novemberBell, testType: "thumbnail" });
+  assert.equal(matchFinishEventToRun(explicit, runs).run, thumb);
+  assert.equal(matchFinishEventToRun(explicit, [novemberRun]).run, null);
+  assert.equal(matchFinishEventToRun({ ...novemberBell, videoId: "" }, runs).ambiguous, true);
+  const duplicates = runs.map((run) => ({ ...run, testType: "title", testId: "logical" }));
+  assert.equal(matchFinishEventToRun(novemberBell, duplicates).run.testId, "logical");
+});
+
+test("channel, material and registry identity cannot override a mismatched Studio finish", () => {
+  for (const changes of [
+    { youtubeChannelId: "UCChannel123456" },
+    { sourceKind: "app_registry" },
+    { optionFingerprint: "different" }
+  ]) {
+    const event = { ...novemberBell, optionFingerprint: "original" };
+    const match = matchFinishEventToRun(event, [{ ...novemberRun, ...changes }]);
+    assert.equal(match.run, null);
+    assert.equal(match.unregistered, true);
+  }
+  const short = { rawText: "A/B test won AI: We updated your video to use the winner" };
+  assert.equal(matchFinishEventToRun(short, []).unregistered, true);
+  assert.equal(consolidateUnmatchedFinishEvents([short]).events.length, 1);
+});
+
+test("manual_bell_text accepts complete pasted notifications and keeps unmatched ones for review", () => {
+  const [input] = expandConnectorEventInputs([{
+    source: "manual_bell_text",
+    channel: "Apps",
+    observedAt: novemberBell.observedAt,
+    rawText: "Notifications Today " + novemberBell.rawText + " 23 hours ago"
+  }]);
+  const event = parseStudioNotification(input);
+  assert.equal(event.videoTitle, "Example Tutorial");
+  assert.equal(event.source, "manual_bell_text");
+  assert.equal(isPromotableStudioFinishEvent(event), true);
+  assert.equal(matchFinishEventToRun(event, [{ ...novemberRun, channel: "Apps" }]).run.testRunId, "november");
+  assert.equal(matchFinishEventToRun(event, []).unregistered, true);
+  assert.equal(consolidateUnmatchedFinishEvents([event]).events.length, 1);
+  for (const rawText of [
+    "A/B test inconclusive Example Tutorial",
+    "A/B test won AI: We updated your video to use the winner",
+    "A/B test won : We updated your video to use the winner",
+    "Test finished. Ran from December 1, 2026 to December 10, 2026.",
+    "An ordinary sentence about an inconclusive A/B test."
+  ]) {
+    const weak = parseStudioNotification({ ...input, rawText, videoId: "video", videoTitle: "Example Tutorial" });
+    assert.equal(isStudioFinishEvidence(weak), false, rawText);
+    assert.equal(matchFinishEventToRun(weak, [novemberRun]).run, null);
+    assert.equal(matchFinishEventToRun(weak, []).unregistered, false);
+  }
+});
+
+const rangeStatus = {
+  source: "studio_page_status", structuredStatus: true, videoId: "abcdefghijk",
+  notificationId: "page:abcdefghijk:title:range",
+  observedAt: "2026-12-13T12:00:00Z",
+  rawText: "Title test finished. Ran from December 1, 2026 at 4:00 PM to December 12, 2026 at 5:00 PM."
+};
+const rangeRun = {
+  videoId: rangeStatus.videoId, testType: "title", testRunId: "original",
+  startDate: "2026-12-01", finishDate: "2026-12-12"
+};
+
+test("verified page ranges match displayed dates, not a reread or guessed timezone", () => {
+  const inputs = expandConnectorEventInputs([rangeStatus]);
+  assert.equal(inputs.length, 1);
+  const event = parseStudioNotification(inputs[0]);
+  assert.equal(event.explicitTestType, "title");
+  assert.equal(event.occurrencePrecision, "estimated");
+  assert.equal(event.occurredAt, "");
+  assert.equal(resolveEventOccurredAt(event), "");
+  assert.equal(eventOccurrenceWindow(event).earliest, "2026-12-12T03:00:00.000Z");
+  const later = parseStudioNotification({ ...rangeStatus, observedAt: "2026-12-21T12:00:00Z" });
+  assert.equal(finishEventHash(event), finishEventHash(later));
+  const runs = [
+    { ...rangeRun, startDate: "2026-12-10", testRunId: "overlapping" },
+    { ...rangeRun, finishDate: "2026-12-13", testRunId: "other-end" },
+    { ...rangeRun, testType: "thumbnail", testRunId: "other-type" }, rangeRun
+  ];
+  assert.equal(matchFinishEventToRun(later, runs).run, rangeRun);
+  assert.equal(matchFinishEventToRun(later, runs).matchedConfidence, "video_id");
+  assert.equal(matchFinishEventToRun(later, [{ ...rangeRun, finishDate: "" }]).run.testRunId, "original");
+  assert.deepEqual(suggestFinishEventMatches(later, runs).map(item => item.testRunId), ["original"]);
+  const different = { ...event, rawText: event.rawText.replace("December 1,", "December 2,") };
+  assert.notEqual(finishEventHash(event), finishEventHash(different));
+});
+
+test("verified dates with an explicit offset preserve the instant and local sheet day", () => {
+  const event = parseStudioNotification({
+    ...rangeStatus,
+    rawText: "Test finished. Ran from Dec 1, 2026 at 1:00 AM +03:00 to Dec 12, 2026 at 1:30 AM +03:00."
+  });
+  assert.equal(event.occurredAt, "2026-12-11T22:30:00.000Z");
+  assert.equal(event.occurrencePrecision, "exact");
+  assert.equal(matchFinishEventToRun(event, [rangeRun]).run, rangeRun);
+  const dateOnly = parseStudioNotification({ ...rangeStatus, rawText: "Test finished. Ran from 2026-12-01 to 2026-12-12" });
+  assert.equal(dateOnly.occurrencePrecision, "estimated");
+  assert.equal(dateOnly.occurredAt, "");
+  assert.equal(matchFinishEventToRun(dateOnly, [rangeRun]).run, rangeRun);
+});
+
+test("unverified, incomplete, impossible and reversed ranges do not establish a run", () => {
+  assert.equal(matchFinishEventToRun({ ...rangeStatus, structuredStatus: false }, [rangeRun]).run, null);
+  for (const text of [
+    "December 1 to December 12", "Dec 1, 2026 to Dec 12",
+    "December 1, 2026 to February 30, 2027", "February 30, 2026 to December 12, 2026",
+    "December 12, 2026 to December 1, 2026", "December 1, 2026 to December 12, 2026 at 5:00 PM PST",
+    "December 1, 2026 to December 12, 2026 at 25:00", "December 1, 2027 to December 12, 2027"
+  ]) {
+    const event = parseStudioNotification({ ...rangeStatus, rawText: "Test finished. Ran from " + text + "." });
+    assert.equal(event.occurredAt, "", text);
+    assert.equal(event.occurrencePrecision, "unknown", text);
+    assert.equal(matchFinishEventToRun(event, [rangeRun]).run, null, text);
+    assert.equal(finishEventHash(event), finishEventHash({ ...event, observedAt: "2026-12-22T12:00:00Z" }));
+  }
+});
+
+test("verified status is required for page evidence, not generic body text", () => {
+  const page = { ...novemberBell, source: "studio_page_status" };
+  assert.equal(isStudioFinishEvidence(page), false);
+  assert.equal(matchFinishEventToRun(page, [novemberRun]).run, null);
+  assert.equal(matchFinishEventToRun(page, []).unregistered, false);
+  assert.equal(isStudioFinishEvidence({ ...page, verifiedStatusElement: true }), true);
+  assert.equal(isStudioFinishEvidence(parseStudioNotification({ ...page, structuredStatus: true })), true);
+  assert.equal(isLikelyFinishNotification("My description talks about an A/B test inconclusive result"), false);
+});
+
+test("recovery rejects failed and conflicted watchers and uses the same identity as ARIA ingest", () => {
+  const tab = {
+    tabUrl: "https://studio.youtube.com/channel/" + novemberBell.channelId,
+    pageIdentity: { accountHints: ["New notification. " + novemberBell.rawText + " 23 hours ago"] }
+  };
+  const extract = (fields) => extractAccessibleFinishEventsFromScan({
+    checkedAt: novemberBell.observedAt, tabs: [{ ...tab, ...fields }]
+  });
+  for (const changes of [{ ok: false }, { identityConflict: true }, { channelId: "UCdifferent12345" },
+    { expectedChannelId: "UCdifferent12345" }, { observedChannelId: "UCdifferent12345" }]) {
+    assert.deepEqual(extract(changes), []);
+  }
+  const [recovered] = extract({});
+  const normal = parseStudioNotification({ ...novemberBell, videoId: "", notificationId: "aria:abcd" });
+  assert.equal(finishEventHash(recovered), finishEventHash(normal));
+});
+
+test("native IDs survive enrichment while distinct IDs and occurrences survive deduplication", () => {
+  const first = { ...novemberBell, notificationId: "native:a" };
+  const second = { ...novemberBell, notificationId: "native:b" };
+  assert.equal(finishEventHash(first), finishEventHash({ ...first, videoId: "", notificationAge: "1 day ago" }));
+  assert.equal(expandConnectorEventInputs([first, second]).length, 2);
+  const later = { ...novemberBell, observedAt: "2026-12-24T08:00:00Z" };
+  assert.equal(consolidateUnmatchedFinishEvents([novemberBell, later]).events.length, 2);
+  const block = novemberBell.rawText + " 1 day ago " + novemberBell.rawText + " 2 weeks ago";
+  const expanded = expandConnectorEventInputs([{ ...first, rawText: block }]);
+  assert.deepEqual(expanded.map((event) => event.notificationAge), ["1 day ago", "2 weeks ago"]);
 });
 
 test("blank finish date stays running instead of becoming a guessed finished item", () => {
@@ -1051,6 +1276,8 @@ test("sheet inspection retains linked workbook identity and skipped policy state
   });
   assert.deepEqual(inspection[0], {
     title: "Thumbnail Tests 2",
+    providerTitle: "Thumbnail Tests 2",
+    identityVerified: false,
     spreadsheetId: "linked-workbook-id",
     externalTabId: "",
     linkedFrom: "Archive index",
