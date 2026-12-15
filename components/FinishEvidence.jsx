@@ -7,7 +7,7 @@ export default function FinishEvidence({ run, compact = false }) {
   return (
     <details className={`finish-evidence${warning ? " is-disputed" : ""}`} open={!compact || undefined}>
       <summary>
-        <strong>Why this result?</strong>
+        <strong>{run.queueStatus === "possible_finish" ? "Why this signal?" : "Why this result?"}</strong>
         <ChevronDown size={16} aria-hidden="true" />
         <span>{reason}</span>
       </summary>
@@ -17,6 +17,13 @@ export default function FinishEvidence({ run, compact = false }) {
             <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
           ))}
         </dl>
+        {run.candidateRanges?.length > 0 && <div className="fc-alternatives">
+          <strong>Possible matches</strong>
+          {run.candidateRanges.map((row, index) => <p key={index}>
+            {row.testType || "Unknown type"} · {row.startDate || "Unknown start"} to {row.finishDate || "unknown end"}
+            {row.closed ? " · Previously closed" : ""}
+          </p>)}
+        </div>}
         {quote ? (
           <figure>
             <figcaption>{run.evidenceDisputed ? "One of the conflicting reports" : "Source text"}</figcaption>

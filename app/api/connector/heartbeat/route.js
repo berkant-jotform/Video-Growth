@@ -1,4 +1,5 @@
 import { sanitizeReceipts } from "@/lib/channel-receipts.mjs";
+import { dispatchAlerts } from "@/lib/dispatch-alerts.js";
 import { recordStudioAudit } from "@/lib/studio-audit.js";
 import { requireConnector } from "@/lib/connector-auth.js";
 import { json, errorJson } from "@/lib/http.js";
@@ -52,7 +53,7 @@ export async function POST(request) {
     let verificationReceipt;
     if (Array.isArray(body.lastStudioScan?.witnesses)) {
       try {
-        verificationReceipt = await recordStudioAudit(connectorId,body.lastStudioScan);
+        verificationReceipt = await recordStudioAudit(connectorId,body.lastStudioScan,body.version);
       } catch (error) {
         // Never disrupt delivery or log the bell contents.
         console.warn("Studio audit sample not saved", error?.code || "storage unavailable");
@@ -105,6 +106,7 @@ export async function POST(request) {
         }
       }).catch(() => {});
     }
+    dispatchAlerts();
     return json({
       ok: true,
       connectorId,

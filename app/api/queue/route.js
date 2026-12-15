@@ -1,14 +1,12 @@
-import { buildUnregisteredRuns, enrichUnregisteredRun } from "@/lib/unmatched-studio-runs.mjs";
+import { enrichUnregisteredRun } from "@/lib/unmatched-studio-runs.mjs";
+import { listInbox } from "@/lib/inbox.js";
 import { queueStamp } from "@/lib/queue-stamp.js";
 import { requireSession } from "@/lib/auth.js";
 import { applyChannelLogoFallbacks, loadConfiguredChannelLogos } from "@/lib/channel-logos.js";
 import { getAppConfig } from "@/lib/config.js";
 import {
   getConnectorStatus,
-  listFinishSignalMatchCandidates,
-  listQueue,
   listRecentResolvedFinishSignals,
-  listUnmatchedFinishEvents,
   summarizeQueue
 } from "@/lib/repository.js";
 import { errorJson, json } from "@/lib/http.js";
@@ -21,23 +19,19 @@ export async function GET() {
     await requireSession();
     const stamp = await queueStamp();
     const status = getConnectorStatus({ includeHistory: true });
-    const [runs, unmatchedEvents, connectorStatus, config, recentResolved] = await Promise.all([
-      status.then(listQueue),
-      listUnmatchedFinishEvents(),
+    const [runs, connectorStatus, config, recentResolved] = await Promise.all([
+      status.then(listInbox),
       status,
       getAppConfig(),
       listRecentResolvedFinishSignals()
     ]);
-    const videoIds = [...new Set(unmatchedEvents.map((event) => event.videoId).filter(Boolean))];
+    const videoIds = [...new Set(runs.filter(r => r.unregistered).map(r => r.videoId).filter(Boolean))];
     // A preview service outage must not hide Studio finishes or block decisions.
-    const [channelLogos, matchCandidates, metadata] = await Promise.all([
+    const [channelLogos, metadata] = await Promise.all([
       loadConfiguredChannelLogos(config).catch(() => ({})),
-      unmatchedEvents.length ? listFinishSignalMatchCandidates() : [],
       videoIds.length ? fetchYouTubeVideoMetadata(videoIds, config.youtubeApiKey).catch(() => ({})) : {}
     ]);
-    const projected = buildUnregisteredRuns(unmatchedEvents, matchCandidates);
-    const unregisteredRuns = projected.map((run) => enrichUnregisteredRun(run, metadata));
-    const runsWithLogos = applyChannelLogoFallbacks([...runs, ...unregisteredRuns], channelLogos);
+    const runsWithLogos = applyChannelLogoFallbacks(runs.map(r => r.unregistered ? enrichUnregisteredRun(r, metadata) : r), channelLogos);
     return json({
       ok: true,
       runs: runsWithLogos,

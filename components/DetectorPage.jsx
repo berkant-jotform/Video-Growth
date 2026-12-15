@@ -47,6 +47,8 @@ import { selectConnectorTarget } from "@/lib/connector-routing.mjs";
 import { matchesDetectorSearch } from "@/lib/detector-filters.mjs";
 import { countNewToday, HISTORICAL_MANUAL_DAYS, istanbulDay, manualCheckView, matchesFinishWindow } from "@/lib/detector-dates.mjs";
 import { reviewChannel, reviewKey, reviewVariants, scopedTests } from "@/lib/review-session.mjs";
+import { CaseControls, CaseFacts, PossibleCard } from "@/components/FinishCase.jsx";
+import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { pruneChannelFilters } from "@/lib/scan-scope.mjs";
 import {
   highestShareDescription,
@@ -56,6 +58,7 @@ import {
 const SECTION_ORDER = [
   "action_conflict",
   "confirmed_finished",
+  "possible_finish",
   "applied_change_observed",
   "past_due_check",
   "uncovered",
@@ -67,6 +70,7 @@ const SECTION_ORDER = [
 const SECTION_LABELS = {
   action_conflict: "Action Conflict",
   confirmed_finished: "Confirmed Finished",
+  possible_finish: "Possible finishes",
   applied_change_observed: "Applied Change Observed",
   past_due_check: "Needs Manual Check",
   historical_manual: `Historical Manual Checks (${HISTORICAL_MANUAL_DAYS}d+)`,
@@ -149,6 +153,7 @@ export default function DetectorPage({ session }) {
   const scanPosting = useRef(false);
   const checkRunning = useRef(false);
   const quickActionPending = useRef(false);
+  const caseRetry = useRef(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [scanInfo, setScanInfo] = useState("");
@@ -177,7 +182,8 @@ export default function DetectorPage({ session }) {
   const [undoAction, updateUndoAction] = useState(null);
   const scanBusy = scanning || checkOperation?.running;
   const sync = useQueueSync({
-    blocked: loading || scanBusy || quickSaving || selected || modalRun || missedTextModalOpen || undoAction,
+    verifying: runs.some(run => run.queueStatus === "possible_finish" && run.verificationStatus === "pending"),
+    blocked: loading || scanBusy || quickSaving || (selected && selected.queueStatus !== "possible_finish") || modalRun || missedTextModalOpen || undoAction,
     refresh
   });
 
@@ -407,7 +413,7 @@ export default function DetectorPage({ session }) {
       if (!data.ok || lifetime.current.signal.aborted) return;
       const changes = notificationDelta(before, after, data.profiles || [], session?.actorName);
       const count = changes.filter((run) => displayedRuns.current?.some((item) =>
-        (item.testId || item.testRunId) === (run.testId || run.testRunId) && item.queueStatus === run.queueStatus
+        reviewKey(item) === reviewKey(run) && item.queueStatus === run.queueStatus
       )).length;
       if (count) notifyBrowser("YouTube A/B Tests", count + (count === 1 ? " new item needs review." : " new items need review."));
     } catch {
@@ -436,8 +442,10 @@ export default function DetectorPage({ session }) {
       return { ...queue, status };
     }, (queue) => {
       const before = displayedRuns.current;
-      displayedRuns.current = queue.runs;
+      displayedRuns.current = Object.assign([...queue.runs], { revision: queue.queueRevision });
       setRuns(queue.runs);
+      setSelected(current => current?.caseId
+        ? queue.runs.find(item => item.caseId === current.caseId) || null : current);
       setUnmatchedEvents(queue.unmatchedEvents || []);
       setConnectorStatus(queue.connectorStatus || []);
       setConnectorConfig(queue.status.connector || { configured: false, channels: [], watcherTabs: [] });
@@ -535,6 +543,7 @@ export default function DetectorPage({ session }) {
           label: full ? "full refresh" : "selected scope"
         }),
         refreshDashboard: () => refresh({ notify: true }),
+        publishStudio: full && refreshThumbnails ? () => refresh({ notify: true, background: true }) : undefined,
         onStage: stage => setCheckOperation({ ...stage, channels, testType }),
         shouldStop: () => cancelRequestedRef.current || lifetime.current.signal.aborted
       });
@@ -984,7 +993,34 @@ export default function DetectorPage({ session }) {
     return payload;
   }
 
+  async function resolveCase(run, action, changes) {
+    if (quickActionPending.current) return;
+    quickActionPending.current = true;
+    setQuickSaving(`case:${run.caseId}`);
+    setError("");
+    setNotice("");
+    setUndoAction(null);
+    try {
+      const receipt = await resolveFinishCase(run, action, changes, caseRetry);
+      setSelected(null);
+      setUndoAction({ ...receipt, run });
+      const read = await refresh();
+      setNotice(caseSaveNotice(run, action, changes, read.runs));
+    } catch (err) {
+      if (err.stale) {
+        setSelected(null);
+        await refresh();
+      }
+      setError(err.message);
+      throw err;
+    } finally {
+      quickActionPending.current = false;
+      setQuickSaving("");
+    }
+  }
+
   async function quickComplete(run, action) {
+    if (run.queueStatus === "possible_finish") return;
     if (quickActionPending.current) return;
     if (requiresRetestConfirmation(run)) {
       setModalInitialAction(action);
@@ -1206,7 +1242,7 @@ export default function DetectorPage({ session }) {
           <header className="detector-command-header">
             <div className="detector-heading">
               <h2>Finish inbox</h2>
-              <span className="inbox-subtitle">{firstLoad ? "Loading queue" : !lastRead ? "Queue unavailable" : activeTests.length + " active overall · " + countNewToday(activeTests, today) + " finished today and pending (Istanbul)"}</span>
+              <span className="inbox-subtitle">{firstLoad ? "Loading queue" : !lastRead ? "Queue unavailable" : activeTests.length + " active overall · " + countNewToday(activeTests, today) + " confirmed today and pending (Istanbul)"}</span>
             </div>
             <div className="detector-command-meta">
               <DetectorHealthIndicators
@@ -1277,7 +1313,7 @@ export default function DetectorPage({ session }) {
             {autoScope && (monitoring.scopeError || monitoring.missingPrimary) && <div className="sync-delay" role="alert">
               {monitoring.scopeError || "Primary channel removed."} <a href="/extension">Check channels</a> or select a channel manually.
             </div>}
-            <StudioPulse devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
+            <StudioPulse runs={activeTests} devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
               channels={coveredChannels} type={scanType} />
             {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
             {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} adds automated bell verification. <a href="/extension">Update extension</a></div>}
@@ -1331,6 +1367,7 @@ export default function DetectorPage({ session }) {
               <option value="all">Everything</option>
               <option value="action_conflict">Action conflict</option>
               <option value="confirmed">Confirmed finished</option>
+              <option value="possible_finish">Possible finishes</option>
               <option value="observed">Applied change observed</option>
               <option value="past_due_check">Needs manual check</option>
               <option value="historical_manual">Historical manual ({HISTORICAL_MANUAL_DAYS}d+)</option>
@@ -1419,7 +1456,7 @@ export default function DetectorPage({ session }) {
         </section>
         </section>
 
-        {activity && <CheckActivity busy={Boolean(scanBusy)} onClose={()=>setActivity(false)} />}
+        {activity && <CheckActivity runs={activeTests} busy={Boolean(scanBusy)} onClose={()=>setActivity(false)} />}
         {scanTools && <DetectorDialog panel label="Scan tools and diagnostics" onClose={() => setScanTools(false)}>
           <div className="scan-tools-sheet">
             <header><h2>Scan tools</h2><button className="icon-button" title="Close scan tools" onClick={() => setScanTools(false)}><X size={18}/></button></header>
@@ -1505,6 +1542,7 @@ export default function DetectorPage({ session }) {
               setModalRun(run);
             }}
             onQuickAction={quickComplete}
+            onResolve={resolveCase}
             onIgnore={ignoreRun}
             onScanChannel={scanChannelNow}
             quickSaving={quickSaving}
@@ -1526,6 +1564,7 @@ export default function DetectorPage({ session }) {
                   setModalRun(run);
                 }}
                 onQuickAction={quickComplete}
+                onResolve={resolveCase}
                 onIgnore={ignoreRun}
                 quickSaving={quickSaving}
                 openedStudioRuns={openedStudioRuns}
@@ -1545,6 +1584,7 @@ export default function DetectorPage({ session }) {
           opened={openedStudioRuns.has(selected.testRunId)}
           onStudioOpen={markStudioOpened}
           onAcceptMatch={matchUnregisteredRun}
+          onResolve={resolveCase}
           quickSaving={quickSaving}
         />
         </DetectorDialog>
@@ -2186,6 +2226,7 @@ function eventSourceLabel(source) {
 }
 
 function ChannelBoard({
+  onResolve,
   runs,
   today,
   connectorConfig,
@@ -2217,6 +2258,7 @@ function ChannelBoard({
           onDetails={onDetails}
           onDone={onDone}
           onQuickAction={onQuickAction}
+          onResolve={onResolve}
           onIgnore={onIgnore}
           onScanChannel={onScanChannel}
           quickSaving={quickSaving}
@@ -2232,6 +2274,7 @@ function ChannelBoard({
 }
 
 function BoardLane({
+  onResolve,
   lane,
   today,
   connectorConfig,
@@ -2282,11 +2325,13 @@ function BoardLane({
       </div>
       {collapsed ? null : (
         <div className="board-card-list">
-          {lane.runs.map((run) => (
+          {lane.runs.map((run) => run.queueStatus === "possible_finish" ? (
+            <PossibleCard board key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}/>
+          ) : (
             <BoardCard
               run={run}
               historical={historical.has(run)}
-              key={run.testRunId}
+              key={reviewKey(run)}
               onDetails={onDetails}
               onDone={onDone}
               onQuickAction={onQuickAction}
@@ -2329,7 +2374,7 @@ function BoardCard({ run, historical, onDetails, onDone, onQuickAction, onIgnore
             </span>
           </div>
           <h4>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
-          <p>{outcomeLabel(run)}</p>
+          <p>{run.caseReason || outcomeLabel(run)}{run.caseReason && run.firstConfirmedAt && " · " + cardSignalDateLabel(run)}</p>
           {isAppManagedRun(run) || run.unregistered ? (
             <div className="board-card-context">
               {isAppManagedRun(run) ? <span className="badge app-managed">Studio finish · Not linked to sheet</span> : null}
@@ -2389,6 +2434,7 @@ function BoardCard({ run, historical, onDetails, onDone, onQuickAction, onIgnore
 }
 
 function ChannelGroup({
+  onResolve,
   group,
   onDetails,
   onDone,
@@ -2433,10 +2479,12 @@ function ChannelGroup({
               <span>{runs.length}</span>
             </div>
             <div className="card-grid">
-              {runs.map((run) => (
+              {runs.map((run) => run.queueStatus === "possible_finish" ? (
+                <PossibleCard key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}/>
+              ) : (
                 <TestCard
                   run={run}
-                  key={run.testRunId}
+                  key={reviewKey(run)}
                   onDetails={onDetails}
                   onDone={onDone}
                   onQuickAction={onQuickAction}
@@ -2497,7 +2545,7 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
       <h4 className="card-video-title">{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
       <CardVisual run={run} result={result} />
       <div className="card-copy">
-        <p className="outcome compact">{outcomeLabel(run)}</p>
+        <p className="outcome compact">{run.caseReason || outcomeLabel(run)}</p>
         {isAppManagedRun(run) || run.unregistered || requiresRetestConfirmation(run) ? (
           <div className="card-context">
             {isAppManagedRun(run) ? <span className="badge app-managed">Studio finish · Not linked to sheet</span> : null}
@@ -2612,28 +2660,34 @@ function CardVisual({ run, result }) {
   );
 }
 
-function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quickSaving }) {
+function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onResolve, quickSaving }) {
+  const possible = run.queueStatus === "possible_finish";
+  const destination = studioDestination(run);
   return (
     <aside className="drawer">
       <button className="icon-button drawer-close" onClick={onClose} title="Close details">
         <X size={18} />
       </button>
       <p className="eyebrow">{displayChannel(run)}</p>
-      <h2>{run.videoTitle || run.currentYoutubeTitle || run.videoId}</h2>
+      <h2>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Unidentified Studio signal"}</h2>
       <div className="detail-status">
         <span className={`badge ${statusKey(run)}`}>{SECTION_LABELS[statusKey(run)] || titleCase(statusKey(run))}</span>
-        <strong>{evidenceResultLabel(run)}</strong>
+        <strong>{possible ? run.possibleRetest ? "Possible retest" : "Unconfirmed" : evidenceResultLabel(run)}</strong>
       </div>
       <a
         className={`studio-button wide${opened ? " opened" : ""}`}
-        href={studioDestination(run)}
+        href={destination}
         target="_blank"
         rel="noreferrer"
         onClick={() => onStudioOpen(run)}
       >
         {opened ? <Check size={18} /> : <ExternalLink size={18} />}
-        {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
+        {opened ? "Opened Studio" : destination.includes("/video/") ? "Open Studio" : destination.includes("/channel/") ? "Open channel" : "Open Studio home"}
       </a>
+      {run.caseId && (possible || (run.queueStatus === "confirmed_finished" && run.finishEventId)) && <>
+        <CaseFacts run={run}/>
+        <CaseControls key={run.caseId + ":" + run.caseRevision} run={run} busy={Boolean(quickSaving)} onResolve={onResolve}/>
+      </>}
       <FinishEvidence run={run} />
       <div className="detail-grid">
         <Info label="Video ID" value={run.videoId || "Missing"} />
@@ -2642,10 +2696,10 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
         <Info label="Test lasted" value={testDurationLabel(run)} />
         <Info label="Extension" value={run.connectorCovered ? `Watching${run.connectorActorName ? ` by ${run.connectorActorName}` : ""}` : "Not watching"} />
       </div>
-      {run.unregistered ? (
+      {run.unregistered || run.signalResolution?.suggestions?.length ? (
         <section className="drawer-section">
           <h3>Sheet Match</h3>
-          <p className="muted">{run.signalResolution?.reason || "No matching A/B sheet row found."}</p>
+          {!possible && <p className="muted">{run.signalResolution?.reason || "No matching A/B sheet row found."}</p>}
           {run.signalResolution?.suggestions?.length ? (
             <div className="match-suggestion-list">
               {run.signalResolution.suggestions.map((suggestion) => (
@@ -2657,19 +2711,19 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
                     </span>
                     <em>{suggestion.reason} · {Math.round(Number(suggestion.score || 0) * 100)}% confidence</em>
                   </div>
-                  <button
+                  {!run.caseId && <button
                     className="secondary-button"
                     type="button"
                     onClick={() => onAcceptMatch?.(run, suggestion)}
                     disabled={quickSaving === `${run.testRunId}:MATCH`}
                   >
                     {quickSaving === `${run.testRunId}:MATCH` ? "Matching" : "Accept match"}
-                  </button>
+                  </button>}
                 </div>
               ))}
             </div>
           ) : (
-            <p className="muted">No strong sheet candidate found. You can still handle this Studio signal directly from the card.</p>
+            <p className="muted">No strong sheet candidate found.</p>
           )}
           {run.signalResolution?.youtubeCandidates?.length ? (
             <div className="youtube-candidate-note">
@@ -2719,7 +2773,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
           <img className="current-thumb" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
         ) : null}
       </section>
-      {run.troubles?.length ? (
+      {!possible && run.troubles?.length ? (
         <section className="drawer-section">
           <h3>Source Issues</h3>
           {run.troubles.map((trouble) => (
@@ -2973,6 +3027,7 @@ function boardStatusRank(status) {
   const order = [
     "action_conflict",
     "confirmed_finished",
+    "possible_finish",
     "applied_change_observed",
     "past_due_check",
     "uncovered",
@@ -3008,7 +3063,7 @@ function testTypeRank(type) {
 }
 
 function runSortTime(run) {
-  const value = run.finishEventOccurredAt || run.finishEventAt || run.finishDate || run.startDate || "";
+  const value = run.firstConfirmedAt || run.firstObservedAt || run.finishEventOccurredAt || run.finishEventAt || run.finishDate || run.startDate || "";
   const time = new Date(value).valueOf();
   return Number.isFinite(time) ? time : 0;
 }
@@ -3050,6 +3105,7 @@ function matchesQueueView(run, filter, today) {
 }
 
 function matchesResultFilter(run, filter) {
+  if (run.queueStatus === "possible_finish") return filter === "possible_finish" || filter === "actionable";
   if (filter === "actionable") {
     return isActionableQueueStatus(run.queueStatus);
   }
@@ -3254,6 +3310,7 @@ function canonicalResultCard(run) {
 }
 
 function quickActionOptions(run) {
+  if (run.queueStatus === "possible_finish") return [];
   return [...reviewVariants(run), "NO_CLEAR"];
 }
 
@@ -3332,6 +3389,10 @@ function signalDateLabel(run) {
 }
 
 function cardSignalDateLabel(run) {
+  if (run.firstConfirmedAt && run.queueStatus === "confirmed_finished") {
+    return "Confirmed " + (Date.now() - Date.parse(run.firstConfirmedAt) < 86400000
+      ? relativeAgeShort(run.firstConfirmedAt) : exactDaysAgo(run.firstConfirmedAt));
+  }
   const stamp = run.finishEventOccurredAt || run.finishEventAt;
   if (!stamp) {
     if (run.queueStatus === "past_due_check") return "Manual check";

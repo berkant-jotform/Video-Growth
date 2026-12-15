@@ -7,6 +7,7 @@ const inline = (source) => "data:text/javascript," + encodeURIComponent(source);
 const fixture = inline("export const state = {};");
 const { state } = await import(fixture);
 const modules = {
+  "inbox.js": inline("export const listInbox = async () => [];"),
   "repository.js": inline(`
     import { state } from "${fixture}";
     const noop = async () => {};

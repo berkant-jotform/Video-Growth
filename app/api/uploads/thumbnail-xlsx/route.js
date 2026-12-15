@@ -1,9 +1,9 @@
-import { requireSession } from "@/lib/auth.js";
+import { requireSensitiveAdmin, auditAdmin, adminError, adminJson } from "@/lib/sensitive-admin.js";
 import { del } from "@vercel/blob";
 import { importThumbnailWorkbook, importThumbnailWorkbookBuffer } from "@/lib/uploads.js";
 import { getPreviewBlob } from "@/lib/blob.js";
 import { listUploads } from "@/lib/repository.js";
-import { badRequest, errorJson, json } from "@/lib/http.js";
+import { badRequest } from "@/lib/http.js";
 import { getAppConfig } from "@/lib/config.js";
 import { inactiveSourceTabs } from "@/lib/source-tabs.mjs";
 
@@ -11,7 +11,7 @@ export const runtime = "nodejs";
 
 export async function POST(request) {
   try {
-    await requireSession();
+    const session = await requireSensitiveAdmin(request);
     const config = await getAppConfig();
     if ((request.headers.get("content-type") || "").includes("application/json")) {
       const body = await request.json();
@@ -28,7 +28,8 @@ export async function POST(request) {
           blobToken: config.blobReadWriteToken,
           excludedSheetNames: inactiveSourceTabs(config.sourceTabPolicies, config.excludedSheetTabs, "thumbnail").map((item) => item.sheetName)
         });
-        return json({ ok: true, ...result });
+        auditAdmin(session, "workbook.imported");
+        return adminJson({ ok: true, ...result });
       } finally {
         await del(blobUrl, { token: config.blobReadWriteToken }).catch(() => null);
       }
@@ -49,23 +50,24 @@ export async function POST(request) {
       blobToken: config.blobReadWriteToken,
       excludedSheetNames: inactiveSourceTabs(config.sourceTabPolicies, config.excludedSheetTabs, "thumbnail").map((item) => item.sheetName)
     });
-    return json({ ok: true, ...result });
+    auditAdmin(session, "workbook.imported");
+    return adminJson({ ok: true, ...result });
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }
 
 export async function GET() {
   try {
-    await requireSession();
+    await requireSensitiveAdmin();
     const [uploads, config] = await Promise.all([listUploads(), getAppConfig()]);
     const inactiveTabs = inactiveSourceTabs(
       config.sourceTabPolicies,
       config.excludedSheetTabs,
       "thumbnail"
     );
-    return json({ ok: true, uploads, inactiveTabs });
+    return adminJson({ ok: true, uploads, inactiveTabs });
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Download, ExternalLink, History, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
+import { CASE_ACTIONS } from "@/lib/case-review.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel, reviewOutcomeValue } from "@/lib/review-outcomes.mjs";
 import HistoryExportDrawer from "@/components/HistoryExportDrawer.jsx";
 import {
@@ -296,16 +297,24 @@ export default function HistoryPage({ session }) {
         ) : null}
         <section className="history-list" aria-busy={loading}>
           {filtered.map((item) => (
-            <article className={`history-item ${item.action.status}`} key={`${item.action.actionId}-${item.testRunId}`}>
+            <article className={`history-item ${item.action.status}`} key={item.resolutionId || item.action.resolutionId || `${item.action.actionId}-${item.testRunId}`}>
               <div className="history-item-main">
                 <div className="history-item-meta">
                   <span className={`type-pill ${item.testType || "unknown"}`}>{titleCase(item.testType || "unknown")}</span>
                   <span>{displayHistoryChannel(item.channel)}</span>
                   {item.evidenceDisputed ? <strong>Conflicting results</strong> : null}
-                  {item.unregistered ? <span>Studio notification: no unique match</span> : null}
+                  {item.caseId ? <span>Studio case</span> : item.unregistered ? <span>Studio notification: no unique match</span> : null}
                 </div>
                 <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId || "Untitled test"}</h3>
                 <p>{item.videoId || "Video ID unavailable"}</p>
+                {item.caseId && <details className="fc-history">
+                  <summary>Case details</summary>
+                  <p>Case: {item.caseId}</p>
+                  <p>Resolution: {item.resolutionId || item.action.resolutionId || item.action.actionId}</p>
+                  {item.testRunId && <p>Attempt: {item.testRunId}</p>}
+                  {(item.caseReason || item.reason) && <p>{item.caseReason || item.reason}</p>}
+                  {item.action.note && item.action.note !== (item.caseReason || item.reason) && <p>{item.action.note}</p>}
+                </details>}
                 {item.action.undoneAt ? (
                   <p>
                     {item.action.status === "undone" ? "Undone" : "Replaced"} by {item.action.undoneBy || "reviewer"}{" "}
@@ -328,7 +337,7 @@ export default function HistoryPage({ session }) {
                     <Pencil size={14} /> Correct
                   </button>
                 ) : <small>Read-only</small>}
-                {studioVideoLink(item.videoId) !== "https://studio.youtube.com" ? (
+                {!item.uncertainVideo && studioVideoLink(item.videoId) !== "https://studio.youtube.com" ? (
                   <a className="secondary-button compact-button" href={studioVideoLink(item.videoId)} target="_blank" rel="noreferrer">
                     <ExternalLink size={15} /> Open Studio
                   </a>
@@ -415,6 +424,7 @@ function studioVideoLink(videoId) {
 }
 
 function canEdit(item) {
+  if (item.caseId && (item.resolutionId || item.action?.resolutionId)) return false;
   return Boolean(item.canCorrect && item.testRunId && item.action?.actionId && !item.action.undoneAt &&
     (!item.action.status || item.action.status === "current") &&
     item.currentActionId === item.action.actionId);
@@ -426,7 +436,8 @@ function changedOutcome(item, value) {
 }
 
 function labelAction(action, note) {
-  return reviewActionLabel(action, note);
+  const key = String(action).toLowerCase();
+  return Object.hasOwn(CASE_ACTIONS, key) ? CASE_ACTIONS[key] : reviewActionLabel(action, note);
 }
 
 function actionTone(action) {

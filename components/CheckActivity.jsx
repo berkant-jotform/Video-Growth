@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Check, CircleStop, Clock, Copy, RefreshCw, X } from "lucide-react";
 import { DetectorDialog } from "./DetectorDialog.jsx";
 import StudioAudit, { isStudioAudit } from "./StudioAudit.jsx";
+import { CaseFacts } from "./FinishCase.jsx";
+import { reviewChannel, reviewResultLabel } from "@/lib/review-session.mjs";
 
 const labels = {
   running:"Checking", claimed:"Starting", queued:"Waiting for browser", complete:"Complete",
@@ -51,11 +53,12 @@ function Entry({event}) {
   </li>;
 }
 
-export default function CheckActivity({onClose,busy}) {
+export default function CheckActivity({onClose,busy,runs=[]}) {
   const [events,setEvents] = useState(null);
   const [error,setError] = useState("");
   const [view,setView] = useState("recent");
   const [audit,setAudit] = useState(null);
+  const [caseStats,setCaseStats] = useState(null);
   const verifying = view==="audit";
   const problems = view==="issues";
   const [retry,setRetry] = useState(0);
@@ -78,6 +81,7 @@ export default function CheckActivity({onClose,busy}) {
         if(verifying) setAudit(data);
         else {
           setEvents(data.events);
+          setCaseStats(data.cases || null);
           if(data.events.some(pending))delay=5000;
         }
         setError("");
@@ -93,6 +97,8 @@ export default function CheckActivity({onClose,busy}) {
     return ()=>{controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange",load);};
   },[busy,retry,verifying]);
   const shown=verifying?[]:(events || []).filter(e=>!problems || e.issues.length);
+  const cases = runs.filter(run => run.caseId && (run.queueStatus === "possible_finish" ||
+    (run.queueStatus === "confirmed_finished" && run.caseReason)));
   return <DetectorDialog panel label="Check activity" onClose={onClose}>
     <section className="scan-tools-sheet activity-sheet">
       <header>
@@ -116,6 +122,18 @@ export default function CheckActivity({onClose,busy}) {
       {verifying ? (
         audit ? <StudioAudit audit={audit}/> : !error && <p role="status">Loading verification...</p>
       ) : <>
+        {caseStats?.attention > 0 && <p role="alert">{caseStats.attention} deliveries failed or could not be confirmed in the last 24 hours. Check the destination before resending.</p>}
+        {!problems && <details className="fc-activity">
+          <summary>Finish case activity ({cases.length} open)</summary>
+          {caseStats && <p>Now: {caseStats.verifying} verifying, {caseStats.queued} notifications pending.
+            Last 24 hours: {caseStats.verified} verified on test pages, {caseStats.dismissed} marked already handled or still running.</p>}
+          {cases.map(run => <div key={run.caseId}>
+            <strong>{reviewChannel(run)} · {run.queueStatus === "possible_finish" ? reviewResultLabel(run) : "Confirmed finish"}</strong>
+            <p>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Unidentified Studio signal"}</p>
+            <CaseFacts run={run}/>
+          </div>)}
+          <a href="/history">Resolved cases and reviewer decisions</a>
+        </details>}
         {!events && !error && <p role="status">Loading activity...</p>}
         {events && !shown.length && <p role="status">{problems?"No issues in recent checks.":"No recent checks recorded."}</p>}
         <ol>{shown.map(e=><Entry key={e.kind+e.id+e.at} event={e}/>)}</ol>

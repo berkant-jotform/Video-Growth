@@ -3,9 +3,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Bell, ChevronDown, Mail, Plus, Save, Send, Settings2, Trash2, Users } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
+import AdminUnlock from "@/components/AdminUnlock.jsx";
 
 const STATUS_OPTIONS = [
   ["confirmed_finished", "Confirmed finished"],
+  ["possible_finish", "Possible finish"],
   ["applied_change_observed", "Applied change observed"],
   ["past_due_check", "Needs manual check"],
   ["historical_manual", "Historical checks (90+ days)"],
@@ -38,6 +40,18 @@ const SCHEDULE_STATES = {
 };
 
 export default function NotificationsPage({ session }) {
+  const [unlocked, setUnlocked] = useState(false);
+  return (
+    <AppShell session={session} active="notifications">
+      <main className="workspace notifications-workspace">
+        <AdminUnlock onUnlocked={() => setUnlocked(true)} onLocked={() => setUnlocked(false)} />
+        {unlocked && <ProfileEditor session={session} onExpired={() => setUnlocked(false)} />}
+      </main>
+    </AppShell>
+  );
+}
+
+function ProfileEditor({ session, onExpired }) {
   const [config, setConfig] = useState(null);
   const [schedule, setSchedule] = useState(null);
   const [form, setForm] = useState({});
@@ -49,6 +63,12 @@ export default function NotificationsPage({ session }) {
   const [sending, setSending] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  function accessExpired(...responses) {
+    if (!responses.some(response => [401, 403].includes(response.status))) return false;
+    onExpired();
+    return true;
+  }
 
   useEffect(() => {
     load();
@@ -74,6 +94,7 @@ export default function NotificationsPage({ session }) {
 
   async function load() {
     setError("");
+    setLoading(true);
     try {
       const [configResponse, profilesResponse] = await Promise.all([
         fetch("/api/config", { cache: "no-store" }),
@@ -81,6 +102,8 @@ export default function NotificationsPage({ session }) {
       ]);
       const configPayload = await configResponse.json().catch(() => ({}));
       const profilesPayload = await profilesResponse.json().catch(() => ({}));
+      if (accessExpired(configResponse, profilesResponse)) return;
+      if (profilesPayload.locked) return onExpired();
       if (!configResponse.ok || !configPayload.ok) throw new Error(configPayload.error || "Could not load notification settings.");
       if (!profilesResponse.ok || !profilesPayload.ok) throw new Error(profilesPayload.error || "Could not load notification profiles.");
       setConfig(configPayload.config);
@@ -116,6 +139,7 @@ export default function NotificationsPage({ session }) {
       ]);
       const configPayload = await configResponse.json().catch(() => ({}));
       const profilesPayload = await profilesResponse.json().catch(() => ({}));
+      if (accessExpired(configResponse, profilesResponse)) return;
       if (!configResponse.ok || !configPayload.ok) throw new Error(configPayload.error || "Could not save notification settings.");
       if (!profilesResponse.ok || !profilesPayload.ok) throw new Error(profilesPayload.error || "Could not save notification profiles.");
       setConfig(configPayload.config);
@@ -137,9 +161,10 @@ export default function NotificationsPage({ session }) {
     setError("");
     try {
       const response = await fetch("/api/notifications/digest", { method: "POST" });
+      if (accessExpired(response)) return;
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not send digest.");
-      setMessage(payload.status === "no_matches" ? "No tests matched. Nothing sent." :
+      setMessage(payload.status === "no_matches" ? "No new matching digest to send today." :
         `Accepted by Slack: ${payload.slack.sent}. Accepted by email server: ${payload.smtp.sent}. Skipped: ${payload.skipped}.`);
     } catch (sendError) {
       setError(sendError.message || "Could not send digest.");
@@ -159,6 +184,7 @@ export default function NotificationsPage({ session }) {
         body: JSON.stringify({ profileId: profile.profileId })
       });
       const payload = await response.json().catch(() => ({}));
+      if (accessExpired(response)) return;
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not create browser notification preview.");
       if (!("Notification" in window)) throw new Error("This browser does not support desktop notifications.");
       const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
@@ -183,13 +209,14 @@ export default function NotificationsPage({ session }) {
       {
         profileId: crypto.randomUUID(),
         displayName: name,
-        enabled: true,
+        enabled: false,
+        deliveryMode: "daily",
         emailRecipients: "",
         slackWebhookUrl: "",
         rules: {
           channels: [],
           testTypes: [],
-          statuses: ["confirmed_finished", "applied_change_observed"]
+          statuses: ["confirmed_finished", "possible_finish", "applied_change_observed"]
         }
       }
     ]);
@@ -238,8 +265,7 @@ export default function NotificationsPage({ session }) {
   }, [hasChanges]);
 
   return (
-    <AppShell session={session} active="notifications">
-      <main className="workspace notifications-workspace">
+    <>
         <section className="page-intro notification-hero">
           <div>
             <p className="eyebrow">Notifications</p>
@@ -249,7 +275,7 @@ export default function NotificationsPage({ session }) {
             </p>
           </div>
           <div className="notification-actions">
-            <button className="secondary-button" type="button" onClick={addProfile}>
+            <button className="secondary-button" type="button" onClick={addProfile} disabled={!config}>
               <Plus size={17} />
               Add Profile
             </button>
@@ -275,6 +301,8 @@ export default function NotificationsPage({ session }) {
                 {schedule.lastStartedAt && ` Last start: ${new Date(schedule.lastStartedAt).toLocaleString("en-GB",
                   { timeZone: schedule.timeZone })} (${schedule.timeZone}).`}
                 {schedule.delivery && ` Accepted: ${schedule.delivery.sent}. Failed: ${schedule.delivery.failed}. Skipped: ${schedule.delivery.skipped}.`}
+                {schedule.backlog && ` Queued: ${schedule.backlog.waiting}. Uncertain: ${schedule.backlog.uncertain}. Failed alerts: ${schedule.backlog.failed}.`}
+                {schedule.backlog?.oldest && ` Oldest queued: ${new Date(schedule.backlog.oldest).toLocaleString("en-GB", { timeZone: schedule.timeZone })} Istanbul.`}
                 {schedule.legacyPreference && ` The previous ${schedule.legacyPreference} preference does not change the deployed schedule.`}
               </p>
             )}
@@ -286,6 +314,8 @@ export default function NotificationsPage({ session }) {
             <section className="settings-panel notification-empty full-width">
               <h2>Loading notification profiles...</h2>
             </section>
+          ) : !config ? (
+            <button className="secondary-button" type="button" onClick={load}>Retry loading settings</button>
           ) : profiles.length ? (
             profiles.map((profile) => (
               <ProfileCard
@@ -303,9 +333,7 @@ export default function NotificationsPage({ session }) {
           ) : (
             <section className="settings-panel notification-empty full-width">
               <h2>No notification profiles yet</h2>
-              <p className="muted">{config?.configured?.slack || config?.configured?.digestEmail
-                ? "With no profiles, shared legacy destinations receive matching digests."
-                : "No destinations configured."}</p>
+              <p className="muted">Removing the last profile disables profile delivery without restoring legacy destinations.</p>
               <button className="primary-button" type="button" onClick={addProfile}>
                 <Plus size={17} />
                 Add First Profile
@@ -335,14 +363,13 @@ export default function NotificationsPage({ session }) {
             {error ? <p className="form-error">{error}</p> : null}
             {message ? <p className="form-success">{message}</p> : null}
             <span className="notification-save-state">{hasChanges ? "Unsaved notification changes" : "All notification settings saved"}</span>
-            <button className="primary-button" disabled={saving || loading}>
+            <button className="primary-button" disabled={saving || loading || !config || !hasChanges}>
               <Save size={17} />
               {saving ? "Saving..." : "Save Changes"}
             </button>
           </section>
         </form>
-      </main>
-    </AppShell>
+    </>
   );
 }
 
@@ -362,13 +389,21 @@ function ProfileCard({ profile, channels, sending, previewDisabled, onChange, on
 
       <div className="profile-fields">
         <SettingField label="Name or initials" name={`name-${profile.profileId}`} value={profile.displayName || ""} onChange={(value) => onChange({ displayName: value })} />
+        <label className="setting-field">
+          <span>Delivery</span>
+          <select value={profile.deliveryMode || "daily"} onChange={event => onChange({ deliveryMode: event.target.value })}>
+            <option value="daily">Daily (Istanbul morning)</option>
+            <option value="immediate">Immediate after verification</option>
+            <option value="both">Both</option>
+          </select>
+        </label>
         <SettingField label="Email recipients" name={`email-${profile.profileId}`} value={profile.emailRecipients || ""} onChange={(value) => onChange({ emailRecipients: value })} />
         <SettingField label="Slack webhook URL" name={`slack-${profile.profileId}`} secret value={profile.slackWebhookUrl || ""} onChange={(value) => onChange({ slackWebhookUrl: value })} />
       </div>
 
       <RulePicker title="Channels" hint="Empty means every channel." options={channels.map((channel) => [channel, channel])} value={profile.rules?.channels || []} onChange={(value) => onRuleChange("channels", value)} />
       <RulePicker title="Test type" hint="Empty includes all test types." options={TEST_TYPE_OPTIONS} value={profile.rules?.testTypes || []} onChange={(value) => onRuleChange("testTypes", value)} />
-      <RulePicker title="Statuses" hint="Choose what should notify this profile." options={STATUS_OPTIONS} value={profile.rules?.statuses || []} onChange={(value) => onRuleChange("statuses", value)} />
+      <RulePicker title="Statuses" hint="Immediate alerts cover confirmed and possible finishes only. Passive checks normally run hourly." options={STATUS_OPTIONS} value={profile.rules?.statuses || []} onChange={(value) => onRuleChange("statuses", value)} />
 
       <div className="profile-actions">
         <button className="secondary-button" type="button" onClick={onPreview} disabled={previewDisabled}>

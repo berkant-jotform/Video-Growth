@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { parseSheetRecords } from "../lib/domain.mjs";
 import { planPublicThumbnailTab } from "../lib/public-thumbnail-grid.js";
 import { collectPublicThumbnailAssets } from "../lib/public-thumbnail-import.js";
+import { createPreviewStore, previewHash } from "../lib/preview-cache.js";
 import { ScanCancelledError } from "../lib/scan-cancellation.mjs";
 
 // No real SDK, repository, Google requests or app configuration in this suite.
@@ -100,6 +101,55 @@ test("stages reordered A/B/C with original record references, no DB writes or le
     assert.equal(asset.imageSha256, Buffer.from(digest).toString("hex"));
   }
   assert.doesNotMatch(JSON.stringify(result), /googleusercontent|sheets-images-rt|"buffer"/);
+});
+
+test("a verified attempt cannot borrow a changed A/B mapping, stale GID, or duplicate image cell", () => {
+  const record = fresh("book", "0");
+  const plan = (html, target = record) => planPublicThumbnailTab({ html, gid: "0", records: [target], today });
+  const swap = grid().replace("Thumbnail B", "Placeholder").replace("Thumbnail A", "Thumbnail B")
+    .replace("Placeholder", "Thumbnail A");
+  assert.deepEqual(plan(swap), []);
+  assert.deepEqual(plan(grid(), { ...record, externalTabId: "9" }), []);
+  assert.deepEqual(plan(grid(), { ...record, testRunId: "" }), []);
+  assert.deepEqual(plan(grid(), { ...record, sourcePayload: { ...record.sourcePayload, spreadsheetId: "other" } }), []);
+  assert.deepEqual(plan(grid().replace(img("B"), img("A"))), []);
+  assert.deepEqual(plan(grid().replace(img("C"), ""), { ...record, configuredVariantCount: 3 }), []);
+  assert.deepEqual(plan(grid().replace("?q=" + video, "?url=https%3A%2F%2Fyoutu.be%2FOTHER_VIDEO")), []);
+  assert.throws(() => plan(grid().replace("</table>", "")), /Incomplete/);
+});
+
+test("hidden unused Thumbnail C and count columns do not suppress verified A/B pairs", () => {
+  const common = ["Test Start / Published Date", "Test Finish Date", "Test Duration", "Video URL",
+    "Video Title", "Thumbnail A", "Thumbnail B"];
+  const shares = ["A - Watch-Time Share", "B - Watch-Time Share"];
+  const csvHeaders = [...common, "Thumbnail C", "A - Character Count", "B - Character Count",
+    "C - Character Count", ...shares, "C - Watch-Time Share", "Done"];
+  const data = ["January 21", "", "", video, "Example"];
+  const [record] = parseSheetRecords({ spreadsheetId: "book", externalTabId: "0", sourceKind: "thumbnail",
+    sheetName, today, values: [csvHeaders, [...data, "", "", "", "", "", "", "55%", "45%", "", "TRUE"]] });
+  const html = '<table class="waffle">' + tr(1, [...common, ...shares, "Done"]) +
+    tr(2, [...data, img("A"), img("B"), "55%", "45%", "TRUE"]) + "</table>";
+  const plan = target => planPublicThumbnailTab({ html, gid: "0", records: [target], today });
+  assert.deepEqual(plan(record)[0].variants.map(v => v.option), ["A", "B"]);
+  for (const change of [{ configuredVariantCount: 3 }, { options: { C: "Third" } },
+    { watchTimeShare: { ...record.watchTimeShare, C: 0 } }]) {
+    assert.deepEqual(plan({ ...record, ...change }), []);
+  }
+});
+
+test("direct images can stage a complete private fallback without a Blob token or DB writes", async t => {
+  mockGoogle(t);
+  const cache = createPreviewStore();
+  const record = fresh("book", "0");
+  const { assets, warnings } = await collectPublicThumbnailAssets({
+    records: [record], today, store: image => cache.store(image)
+  });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(assets.map(asset => asset.option).sort(), ["A", "B", "C"]);
+  for (const asset of assets) {
+    assert.equal(asset.testRunId, record.testRunId);
+    assert.equal(previewHash(asset.url), asset.imageSha256);
+  }
 });
 
 test("owner enrichment cannot change the source tab used to verify a thumbnail pair", () => {

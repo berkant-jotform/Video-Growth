@@ -48,8 +48,8 @@ test("public tab manifest matches by title, preserves provider spaces and gid ze
     body: gid => gid === "0" ? "Video URL,Thumbnail A,Thumbnail B" : csv.replace(row[2], link) });
   assert.deepEqual(tabs.map(t => [t.title, t.externalTabId, t.readStatus]),
     [[" A  B ", "0", "fresh"], [title, "42", "fresh"]]);
-  assert.deepEqual(calls.slice(1), [root + "/htmlview", root + "/gviz/tq?tqx=out:csv&gid=0",
-    root + "/gviz/tq?tqx=out:csv&gid=42"]);
+  assert.deepEqual(calls.slice(1), [root + "/htmlview", root + "/export?format=csv&gid=0",
+    root + "/export?format=csv&gid=42"]);
 });
 
 test("generic tab names require title source context before recovering hidden links", async () => {
@@ -124,7 +124,7 @@ test("wrong grid, row, title, dates, conflicting or untrusted links and partial 
 test("cancellation before hyperlink lookup propagates without requesting a grid", async () => {
   const calls = [];
   await assert.rejects(read({ calls, checkpoint: () => {
-    if (calls.some(url => url.includes("gviz"))) throw new ScanCancelledError();
+    if (calls.some(url => url.includes("/export?format=csv"))) throw new ScanCancelledError();
   } }), { code: "SCAN_CANCELLED" });
   assert.equal(calls.includes(target + "42"), false);
 });

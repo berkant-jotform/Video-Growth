@@ -495,3 +495,104 @@ test("historical anonymous notifications remain linked to their retired source",
   const [old] = await sql`SELECT processing_status,test_run_id FROM finish_events WHERE event_id='old-anonymous'`;
   assert.deepEqual(old, { processing_status:"matched", test_run_id:"old-sheet" });
 });
+
+test("fresh bell on a closed, undated attempt: one shared case, reviewer wins over late worker, undo and replay",async () => {
+  process.env.SESSION_SECRET = crypto.randomUUID();
+  const {listInbox}=await import("../lib/inbox.js");
+  const {resolveCase,undoCase}=await import("../lib/case-actions.js");
+  const {verifyCase}=await import("../lib/verify-case.js");
+  const {buildReviewQueue}=await import("../lib/review-session.mjs");
+  const {digestRows}=await import("../lib/notifications.js");
+  const channelId="UC7777777777777777777777", videoId="freshCase08";
+  const title="How to Add New Confirmations";
+  await sql`INSERT INTO logical_tests(test_id) VALUES ('closed8')`;
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+    row_number,test_type,status,start_date,channel,youtube_channel_id,video_title)
+    VALUES ('old8','closed8',${videoId},'title','sheet8','July',3,'title','sheet_marked_done','2026-01-01','Apps',${channelId},${title})`;
+  const input={events:[{...event,notificationId:"native:release8",videoId,channel:"Apps",channelId,
+    rawText:"A/B test performed well for all "+title+": Results with very similar performance",
+    observedAt:"2026-12-03T08:00:00.000Z",notificationAge:"1 hour ago"}]};
+  const [saved]=await repo.recordConnectorEvents(input);
+  assert.equal(saved.processingStatus,"unmatched");
+  const inbox=await listInbox();
+  const r=inbox.find(r=>r.finishEventId===saved.eventId);
+  assert.equal(r.queueStatus,"possible_finish");
+  assert.equal(r.verificationStatus,"unresolved");
+  assert.equal(r.possibleRetest,true);
+  assert.equal(buildReviewQueue(inbox).filter(i=>i.caseId===r.caseId).length,1);
+  assert.equal(digestRows({queue:inbox}).filter(i=>i.caseId===r.caseId).length,1);
+  assert.equal(repo.summarizeQueue(inbox,inbox).newlyFinished,0);
+  const device="test-watch-8";
+  const claim=()=>verifyCase({connectorId:device,action:"claim",channelIds:[channelId]},device,[channelId]);
+  const {job}=await claim();
+  assert.equal(job.caseId,r.caseId);
+  assert.equal((await claim()).job,null);
+  const complete={...job,connectorId:device,action:"complete",status:"verified"};
+  await assert.rejects(verifyCase({...complete,leaseToken:"wrong"},device,[channelId]),{status:400});
+  const body={operationId:crypto.randomUUID(),action:"already_handled",targetId:r.caseId,expectedRevision:r.caseRevision};
+  const receipt=await resolveCase(body,"QA");
+  assert.deepEqual(await resolveCase(body,"QA"),receipt);
+  await assert.rejects(resolveCase({...body,operationId:crypto.randomUUID()},"Other"),{status:409});
+  assert.equal((await verifyCase(complete,device,[channelId])).status,"stale");
+  assert.equal((await verifyCase(complete,device,[channelId])).duplicate,true);
+  await repo.rematchUnmatchedFinishEvents();
+  await repo.recordConnectorEvents(input);
+  const read=async()=>(await listInbox()).find(i=>i.caseId===r.caseId);
+  assert.equal(await read(),undefined);
+  await assert.rejects(undoCase({...receipt,actorName:"Other"}),{status:403});
+  await undoCase({...receipt,actorName:"QA"});
+  const restored=await read();
+  assert.equal(restored.queueStatus,"possible_finish");
+  assert.notEqual(restored.caseRevision,r.caseRevision);
+  const edit=async action=>resolveCase({...body,action,operationId:crypto.randomUUID(),expectedRevision:(await read()).caseRevision},"QA");
+  const running=await edit("still_running");
+  assert.equal(await read(),undefined);
+  await undoCase({...running,actorName:"QA"});
+  const fresh=await edit("new_test");
+  assert.equal((await read()).queueStatus,"confirmed_finished");
+  await repo.resolveReviewItem({targetType:"finish_event",targetId:saved.eventId,action:"A",actorName:"QA",operationId:crypto.randomUUID()});
+  await assert.rejects(undoCase({...fresh,actorName:"QA"}),{status:409});
+  assert.equal(await read(),undefined);
+  assert.ok((await repo.listHistory({})).some(i=>i.caseId===r.caseId && i.action.action==="NEW_TEST"));
+});
+
+test("explicit reviewer correction survives title drift and revalidation, and can be undone", async()=>{
+  const {listInbox}=await import("../lib/inbox.js");
+  const {resolveCase,undoCase}=await import("../lib/case-actions.js");
+  const videoId="verified008",channelId="UC1111111111111111111111";
+  await sql`INSERT INTO logical_tests(test_id) VALUES ('correction8')`;
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+    row_number,test_type,status,start_date,channel,youtube_channel_id,video_title)
+    VALUES ('correct8','correction8',${videoId},'title','sheet8','August',10,'title','running','2026-01-01','Apps',${channelId},'Changed title')`;
+  await sql`INSERT INTO finish_events(event_id,event_hash,channel,channel_id,source,raw_text,matched_confidence,
+    detected_outcome,observed_at,notification_age,payload)
+    VALUES ('fix8','fix8','Apps',${channelId},'studio_bell',${event.rawText},'ambiguous',
+    'no_clear','2026-12-03','1 day ago','{"videoTitle":"Creating forms with Claude"}')`;
+  const get=async()=> (await listInbox()).find(r=>r.caseId==="event:fix8");
+  const old=await get();
+  const receipt=await resolveCase({targetId:old.caseId,expectedRevision:old.caseRevision,action:"correct",
+    operationId:crypto.randomUUID(),videoId,channel:"Apps",testType:"title",testRunId:"correct8"},"QA");
+  await repo.rematchUnmatchedFinishEvents();
+  await repo.revalidateMatchedFinishEvents();
+  const linked=await get();
+  assert.equal(linked.testRunId,"correct8");
+  assert.equal(linked.queueStatus,"confirmed_finished");
+  await undoCase({...receipt,actorName:"QA"});
+  assert.equal((await get()).queueStatus,"possible_finish");
+});
+
+test("a page status must prove target, timing and type before a possible retest can be upgraded",async()=>{
+  const {evaluateVerification}=await import("../lib/verify-case.js");
+  const run={verificationVideoId:event.videoId,youtubeChannelId:event.channelId,testType:"unknown",firstObservedAt:event.observedAt,
+    finishEventNotificationAge:"1 hour ago",candidateTestRunIds:["old8"],possibleRetest:true,
+    candidateRanges:[{testType:"title",startDate:"2026-01-01",finishDate:"",closed:true}]};
+  const page={source:"studio_page_status",videoId:event.videoId,channelId:event.channelId,
+    url:"https://studio.youtube.com/video/"+event.videoId+"/edit",verifiedStatusElement:true,structuredStatus:true,
+    rawText:"Title test finished. Ran from 2026-11-28 06:30 UTC to 2026-12-03 06:30 UTC.",explicitTestType:"title"};
+  const check=changes=>evaluateVerification(run,{...page,...changes},new Date("2026-12-04T00:00Z"));
+  assert.equal(check({})?.finishDate,"2026-12-03");
+  for(const change of [{channelId:"other"},{verifiedStatusElement:false},{url:"https://studio.youtube.com/"},
+    {rawText:"Test running"},{explicitTestType:""},{rawText:page.rawText.replace("12-03","11-29")}]){
+    assert.equal(check(change),null);
+  }
+});

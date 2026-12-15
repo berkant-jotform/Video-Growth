@@ -5,7 +5,7 @@ import { Activity, ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Clock3, H
 import { canonicalChannelName } from "@/lib/channels.mjs";
 import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
 import { HISTORICAL_MANUAL_DAYS } from "@/lib/manual-checks.mjs";
-import { reviewHref } from "@/lib/review-session.mjs";
+import { reviewChannel, reviewHref, reviewType } from "@/lib/review-session.mjs";
 
 function Count({value}) {
   const last = useRef(0);
@@ -41,6 +41,7 @@ export function ReviewMetrics({channel, testType, runs, today, matchesView, sele
       `Historical manual checks started at least ${HISTORICAL_MANUAL_DAYS} days ago (Istanbul)`]
   ];
   const counts = Object.fromEntries(metrics.map(([id]) => [id, runs.filter(run => matchesView(run, id, today)).length]));
+  const possible = runs.filter(run => run.queueStatus === "possible_finish").length;
   return <div className="pulse-metrics" aria-label="Queue views">
     {metrics.map(([id, name, Icon, tone, title]) => (
       <button key={id} title={title} aria-pressed={selected === id}
@@ -50,6 +51,8 @@ export function ReviewMetrics({channel, testType, runs, today, matchesView, sele
         {loading ? <span className="count-wait"/> : <Count value={counts[id]} />}
       </button>
     ))}
+    {possible > 0 && !loading && <button type="button" className="fc-possible" aria-pressed={selected === "possible_finish"}
+      onClick={() => select("possible_finish")}><CircleAlert size={15}/>{possible} possible</button>}
     <a href={reviewHref(channel, testType)} className="pulse-review">Review session{loading ? "" : " (" + counts.actionable + ")"} <ArrowRight size={16} /></a>
   </div>;
 }
@@ -58,7 +61,7 @@ function time(value) {
   return new Date(value).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
 }
 
-export function StudioPulse({devices, channels, watchers, loading, type = "all"}) {
+export function StudioPulse({devices, channels, watchers, loading, type = "all", runs = []}) {
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -84,7 +87,10 @@ export function StudioPulse({devices, channels, watchers, loading, type = "all"}
     }
     const label = receipt?.committed ? receipt.readMethod === "empty" ? "Verified empty" : "Verified"
       : receipt?.deferred ? "Delivery pending" : receipt?.error || "No recent read";
-    return {channel,receipt,history,label};
+    const scoped = runs.filter(run => reviewChannel(run) === canonicalChannelName(channel) && (type === "all" || reviewType(run) === type));
+    return {channel,receipt,history,label,
+      possible: scoped.filter(run => run.queueStatus === "possible_finish").length,
+      confirmed: scoped.filter(run => run.queueStatus === "confirmed_finished").length};
   });
   const verified = rows.filter(r => r.receipt?.committed).length;
   return <section className="studio-pulse">
@@ -99,8 +105,8 @@ export function StudioPulse({devices, channels, watchers, loading, type = "all"}
       <ChevronDown size={16}/>
     </button>
     {open && <div className="pulse-detail">
-      <table><thead><tr><th>Channel</th><th>Last 24 hours</th><th>Latest read</th><th>New</th><th>Seen</th><th>Pending</th></tr></thead>
-      <tbody>{rows.map(({channel,receipt:r,history,label}) => <tr key={channel}>
+      <table><thead><tr><th>Channel</th><th>Last 24 hours</th><th>Latest read</th><th>New signals</th><th>Seen</th><th>Pending</th><th>Possible in queue</th><th>Confirmed in queue</th></tr></thead>
+      <tbody>{rows.map(({channel,receipt:r,history,label,possible,confirmed}) => <tr key={channel}>
         <th>{channel}</th>
         <td><div className="read-history" aria-label={history.filter(h=>h?.committed).length+" hours with verified reads"}>
           {history.map((h,i) => <i key={i} className={!h ? "idle" : h.committed ? "verified" : "incomplete"}
@@ -108,6 +114,7 @@ export function StudioPulse({devices, channels, watchers, loading, type = "all"}
         </div></td>
         <td>{label}{r && " · "+time(r.checkedAt)}</td>
         <td>{r?.accepted ?? "-"}</td><td>{r?.duplicate ?? "-"}</td><td>{r?.deferred ?? "-"}</td>
+        <td>{possible}</td><td>{confirmed}</td>
       </tr>)}</tbody></table>
       <a href="/extension">Manage Studio channels <ArrowRight size={14}/></a>
     </div>}

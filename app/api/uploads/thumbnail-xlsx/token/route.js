@@ -1,17 +1,17 @@
 import { handleUpload } from "@vercel/blob/client";
-import { requireSession } from "@/lib/auth.js";
+import { requireSensitiveAdmin, auditAdmin, adminError, adminJson } from "@/lib/sensitive-admin.js";
 import { getAppConfig } from "@/lib/config.js";
-import { errorJson, json } from "@/lib/http.js";
 
 export const runtime = "nodejs";
 
 export async function POST(request) {
   try {
+    const session = await requireSensitiveAdmin(request);
     const body = await request.json();
-    if (body?.type === "blob.generate-client-token") await requireSession();
+    if (body?.type !== "blob.generate-client-token") return adminJson({ ok: false }, { status: 400 });
     const config = await getAppConfig();
     if (!config.blobReadWriteToken) {
-      return json({ ok: false, error: "Vercel Blob is not configured." }, { status: 503 });
+      return adminJson({ ok: false, error: "Vercel Blob is not configured." }, { status: 503 });
     }
     const result = await handleUpload({
       request,
@@ -33,8 +33,9 @@ export async function POST(request) {
         };
       }
     });
-    return json(result);
+    auditAdmin(session, "upload-token.issued");
+    return adminJson(result);
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }

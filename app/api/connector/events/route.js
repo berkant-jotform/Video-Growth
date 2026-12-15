@@ -1,4 +1,5 @@
 import { requireConnector } from "@/lib/connector-auth.js";
+import { dispatchAlerts } from "@/lib/dispatch-alerts.js";
 import { badRequest, json, errorJson } from "@/lib/http.js";
 import { recordConnectorEvents, recordDiagnosticLog } from "@/lib/repository.js";
 import { expandConnectorEventInputs } from "@/lib/finish-events.mjs";
@@ -74,6 +75,7 @@ export async function POST(request) {
         replies.find(r => r.processingStatus === "unmatched") ||
         replies.find(r => r.processingStatus === "duplicate") || replies[0];
     });
+    dispatchAlerts();
     return json({
       ok: true,
       received: events.length,

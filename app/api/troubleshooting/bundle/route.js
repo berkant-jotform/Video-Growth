@@ -6,7 +6,6 @@ import {
   lastScanRun,
   lastSuccessfulScanRun,
   listDiagnosticLogs,
-  listQueue,
   listUnmatchedFinishEvents,
   summarizeQueue
 } from "@/lib/repository.js";
@@ -23,7 +22,7 @@ export async function GET() {
       lastSuccessfulScanRun(),
       getConnectorStatus(),
       listDiagnosticLogs({ limit: 120 }),
-      listQueue(),
+      import("@/lib/inbox.js").then(module => module.listInbox()),
       listUnmatchedFinishEvents()
     ]);
     return json({
@@ -35,7 +34,7 @@ export async function GET() {
         version: APP_VERSION,
         latestExtensionVersion: LATEST_EXTENSION_VERSION
       },
-      config: publicConfig(config),
+      config: { configured: publicConfig(config).configured },
       scans: {
         lastScan,
         lastSuccessfulScan

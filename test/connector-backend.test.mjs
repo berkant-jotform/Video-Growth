@@ -70,6 +70,7 @@ test("mixed DOM groups cannot cache an excluded sibling; missing writes defer; d
     requireConnector: async () => ({}),
     expandConnectorEventInputs: ([event]) => Array(event.size).fill(event),
     recordConnectorEvents: async () => replies,
+    dispatchAlerts: () => {},
     recordDiagnosticLog: async () => { throw new Error("logger unavailable"); },
     errorJson: (error) => { throw error; }, json: (value) => value
   });

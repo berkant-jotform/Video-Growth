@@ -16,6 +16,11 @@ export async function POST(request) {
     const targetType = String(body.targetType || "").trim();
     const targetId = String(body.targetId || "").trim();
     const action = String(body.action || "ignore").trim();
+    if (targetType === "case") {
+      const { resolveCase } = await import("@/lib/case-actions.js");
+      const resolution = await resolveCase(body,session.actorName);
+      return json({ok:true,resolution,...resolution});
+    }
     if (!ALLOWED_TARGET_TYPES.has(targetType)) throw badRequest("Unsupported resolution target.");
     if (!targetId) throw badRequest("Missing targetId.");
     if (!ALLOWED_ACTIONS.has(action)) throw badRequest("Unsupported resolution action.");

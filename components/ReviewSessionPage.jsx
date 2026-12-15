@@ -6,6 +6,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, RefreshCw, RotateCcw, Undo2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import FinishEvidence from "@/components/FinishEvidence.jsx";
+import { CaseControls, CaseFacts } from "@/components/FinishCase.jsx";
+import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { evidenceTiming } from "@/lib/finish-evidence.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
 import {
@@ -38,6 +40,7 @@ export default function ReviewSessionPage({ session }) {
   const requestId = useRef(0);
   const reader = useRef(null);
   const pending = useRef(false);
+  const caseRetry = useRef(null);
 
   useEffect(() => {
     let savedChannel = "";
@@ -122,17 +125,27 @@ export default function ReviewSessionPage({ session }) {
   );
   const safeIndex = Math.max(0, queue.findIndex((item) => reviewKey(item) === selected));
   const run = queue[safeIndex] || null;
-  const needsRetest = Boolean(run?.possibleRetest && !run.latestAction);
+  const possible = run?.queueStatus === "possible_finish";
+  const destination = run && studioDestination(run);
+  const needsRetest = Boolean(!possible && run?.possibleRetest && !run.latestAction);
   const busy = Boolean(saving || loading);
   const locked = busy || !fresh;
-  const disabled = locked || !run || (needsRetest && retestRun !== run.testRunId);
+  const disabled = locked || possible || !run?.testRunId || (needsRetest && retestRun !== run.testRunId);
   const nextRun = queue[safeIndex + 1] || null;
   const progressPercent = total ? Math.round(handled / total * 100) : 0;
 
   useEffect(() => {
     setOpenedStudioRun("");
     setRetestRun("");
-  }, [run?.testRunId]);
+  }, [run?.testRunId, run?.caseId]);
+
+  useEffect(() => {
+    if (locked || !possible || run.verificationStatus !== "pending") return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !pending.current) load(reviewKey(run));
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [locked, possible, run, channel, testType]);
 
   useEffect(() => {
     if (!nextRun || typeof window === "undefined") return;
@@ -173,10 +186,10 @@ export default function ReviewSessionPage({ session }) {
       const updated = await load();
       const stillOpen = payload.conflict || updated?.some((item) =>
         reviewKey(item) === reviewKey(run) &&
-        ["confirmed_finished", "action_conflict"].includes(item.queueStatus));
+        ["confirmed_finished", "action_conflict", "possible_finish"].includes(item.queueStatus));
       const counted = Boolean(updated && !payload.duplicate && !stillOpen);
       if (counted) setHandledRuns((items) => [...items, {
-        testId: run.testId, testRunId: run.testRunId, channel: run.channel,
+        caseId: run.caseId, testId: run.testId, testRunId: run.testRunId, channel: run.channel,
         youtubeChannelTitle: run.youtubeChannelTitle, testType: run.testType
       }]);
       if (!payload.duplicate) {
@@ -191,6 +204,32 @@ export default function ReviewSessionPage({ session }) {
     } catch (saveError) {
       await load();
       setError(saveError.message || "Could not save outcome.");
+    } finally {
+      pending.current = false;
+      setSaving("");
+    }
+  }
+
+  async function resolveCase(current, action, changes) {
+    if (locked || pending.current) return;
+    pending.current = true;
+    setSaving(action);
+    setNotice("");
+    setError("");
+    setUndoAction(null);
+    const key = reviewKey(current);
+    try {
+      const receipt = await resolveFinishCase(current, action, changes, caseRetry);
+      const updated = await load(key);
+      if (updated && ["already_handled", "still_running"].includes(action) &&
+          !buildReviewQueue(updated).some(item => reviewKey(item) === key)) {
+        setHandledRuns(items => [...items, current]);
+      }
+      setUndoAction({ ...receipt, key, title: videoName(current) });
+      setNotice(caseSaveNotice(current, action, changes, updated));
+    } catch (err) {
+      if (err.stale) await load(key);
+      setError(err.message);
     } finally {
       pending.current = false;
       setSaving("");
@@ -261,7 +300,7 @@ export default function ReviewSessionPage({ session }) {
 
   const conflict = run?.queueStatus === "action_conflict";
   const recorded = run && !run.evidenceDisputed ? explicitOutcomeAction(run) : "";
-  const verified = run && !run.evidenceDisputed && !conflict &&
+  const verified = run && !possible && !run.evidenceDisputed && !conflict &&
     ["studio_explicit", "sheet_explicit"].includes(run.resultEvidence) &&
     ["winner", "performed_same", "inconclusive"].includes(run.result);
   const variants = run ? reviewVariants(run) : [];
@@ -346,19 +385,20 @@ export default function ReviewSessionPage({ session }) {
                 <strong>{reviewChannel(run)}</strong>
               </div>
               <span>{run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}</span>
-              <span>{run.unregistered ? "Unmatched Studio signal" : run.sourceKind === "app_registry" ? "Studio only" : "Sheet linked"}</span>
+              <span>{possible || run.caseReason ? "Studio signal" : run.unregistered ? "Unmatched Studio signal" : run.sourceKind === "app_registry" ? "Studio only" : "Sheet linked"}</span>
               <strong className={`rs-result ${run.evidenceDisputed || conflict ? "rs-warning" : verified ? "rs-verified" : ""}`}>
-                {run.evidenceDisputed || conflict ? <AlertTriangle size={15} /> : verified ? <CheckCircle2 size={15} /> : null}
+                {possible || run.evidenceDisputed || conflict ? <AlertTriangle size={15} /> : verified ? <CheckCircle2 size={15} /> : null}
                 {reviewResultLabel(run)}
               </strong>
             </header>
 
-            <div className="rs-comparison" key={run.testRunId}>
+            <div className="rs-comparison" key={reviewKey(run)}>
               <section className="rs-video">
                 {run.currentYoutubeThumbnailUrl ? (
                   <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
                 ) : null}
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
+                {(possible || run.caseReason) && <CaseFacts run={run}/>}
                 {run.uncertainVideo && <p className="rs-message rs-warning">
                   Studio reported a finish, but the video ID is unverified. Check the exact title in the channel before saving a decision.
                 </p>}
@@ -367,15 +407,16 @@ export default function ReviewSessionPage({ session }) {
                     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
                   ))}
                 </dl>
-                <a className="rs-link" href={studioDestination(run)} target="_blank" rel="noreferrer"
-                  onClick={() => setOpenedStudioRun(run.testRunId)}>
-                  <ExternalLink size={16} />{run.uncertainVideo ? "Open channel in Studio" :
-                    openedStudioRun === run.testRunId ? "Reopen Studio" : "Open Studio"}
+                <a className="rs-link" href={destination} target="_blank" rel="noreferrer"
+                  onClick={() => setOpenedStudioRun(reviewKey(run))}>
+                  <ExternalLink size={16} />{destination.includes("/channel/") ? "Open channel in Studio" :
+                    !destination.includes("/video/") ? "Studio home" : openedStudioRun === reviewKey(run) ? "Reopen Studio" : "Open Studio"}
                 </a>
                 <FinishEvidence run={run} compact />
               </section>
 
               <section className="rs-choices" aria-label="Review decision">
+                {!possible && <>
                 {run.evidenceDisputed || conflict ? (
                   <div className="rs-message rs-warning">
                     <AlertTriangle size={16} />
@@ -416,21 +457,23 @@ export default function ReviewSessionPage({ session }) {
                     I verified this is a separate retest in Studio.
                   </label>
                 ) : null}
+                </>}
+                {run.caseId && <CaseControls key={run.caseRevision} run={run} onResolve={resolveCase} busy={locked}/>}
               </section>
             </div>
 
             <footer className="rs-footer">
               <button type="button" disabled={locked} onClick={skipCurrent}><Clock3 size={16} />Skip for now</button>
-              <button type="button" className="rs-primary" disabled={disabled || !choice} onClick={() => complete(choice)}>
+              {!possible && <button type="button" className="rs-primary" disabled={disabled || !choice} onClick={() => complete(choice)}>
                 <Check size={17} />{saving && saving !== "UNDO" ? "Saving..." : conflict ? "Save correction" : "Save decision"}
-              </button>
+              </button>}
             </footer>
           </article>
         ) : null}
 
         {undoAction ? (
           <div className="rs-receipt" role="status">
-            <span><strong>{reviewActionLabel(undoAction.action)}</strong> saved for {undoAction.title}</span>
+            <span><strong>{undoAction.label || reviewActionLabel(undoAction.action)}</strong> saved for {undoAction.title}</span>
             <button type="button" onClick={undoComplete} disabled={busy}>
               <Undo2 size={16} />{undoAction.busy ? "Undoing..." : "Undo"}
             </button>

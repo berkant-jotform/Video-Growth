@@ -2,7 +2,8 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.1.4";
+globalThis.__youtubeAbTestsConnectorVersion = "2.2.0";
+let suppressPagePush = false;
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
   minTextLength: MIN_TEXT_LENGTH,
@@ -98,13 +99,19 @@ let currentUrl = location.href;
 let lastNotificationOpenResult = null;
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.temporary) suppressPagePush = true;
+  if (message?.type === "verify-studio-video") {
+    readVideoStatus(message).then(sendResponse)
+      .catch(() => sendResponse({ ok: false, error: "The video status could not be read." }));
+    return true;
+  }
   if (message?.type === "studio-tab-status") {
     sendResponse(studioTabStatus());
     return false;
   }
   if (message?.type !== "scrape-studio-notifications") return false;
   const config = normalizeRuntimeConfig(message.runtimeConfig);
-  scrapeStudioNotifications(config, message.collectWitness === true, message.freshChannelId)
+  scrapeStudioNotifications(config, message.collectWitness === true, message.freshChannelId, message.expectedChannelId)
     .then(({ events, diagnostics }) => sendResponse({ ok: true, events, candidates: events.length,
       diagnostics: { ...diagnostics, runtimeConfigVersion: config.version || "" } }))
     .catch(error => sendResponse({ ok: false, error: error.message,
@@ -341,13 +348,16 @@ function backgroundInbox(config, channelId) {
   return links;
 }
 
-async function scrapeStudioNotifications(config, collectWitness = true, freshChannelId = "") {
+async function scrapeStudioNotifications(config, collectWitness = true, freshChannelId = "", expectedChannelId = "") {
   const url = location.href;
   // Leave headroom for the worker's boundedTabCall, including menu retries.
   const scrollDeadline = Date.now() + 8000 + config.waitAfterOpenMs + config.waitForRowsMs +
     config.scrollRounds * config.scrollDelayMs;
   const channelId = detectChannelId();
   if (!channelId) throw new Error("No verified channel ID.");
+  if ((expectedChannelId && channelId !== expectedChannelId) || studioAccessBlocked()) {
+    throw new Error("Wrong channel or Studio sign-in required.");
+  }
   // Only the worker that just created this inactive dashboard can vouch
   // for preloaded rows. On a reused page require a newly populated inbox.
   const newDashboard = freshChannelId === channelId && performance.now() < 60000 &&
@@ -406,7 +416,8 @@ async function scrapeStudioNotifications(config, collectWitness = true, freshCha
       }
     }
   }
-  if (url !== location.href || channelId !== detectChannelId() || events.some(event => event.channelId !== channelId)) {
+  if (url !== location.href || channelId !== detectChannelId() || studioAccessBlocked() ||
+      events.some(event => event.channelId !== channelId)) {
     throw new Error("Channel changed during capture.");
   }
   const blocked = !backgroundRows && queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel));
@@ -440,8 +451,42 @@ function schedulePageStatusScans() {
 }
 
 async function autoSendStudioPageStatus() {
+  if (suppressPagePush || globalThis.__abTemporaryDocument) return;
   const events = collectStudioPageStatusEvents(detectChannelName());
   if (events.length) await chrome.runtime.sendMessage({ type: "studio-notifications", events }).catch(() => {});
+}
+
+function studioAccessBlocked() {
+  return queryAllDeep("ytcp-sign-in,ytcp-error-page,ytcp-access-denied,form[action*='accounts.google.com']").some(isVisible);
+}
+
+// Never open the bell for a case. Wait for the editor's own status element,
+// not a title, notification, description or text elsewhere in the document.
+async function readVideoStatus({ videoId, channelId, testType, requireRange = true, waitMs = 8000 }) {
+  const url = "https://studio.youtube.com/video/" + videoId + "/edit";
+  const until = Date.now() + Math.min(12000, Math.max(0, waitMs));
+  let identified = false;
+  do {
+    const observed = detectChannelId();
+    if (location.href !== url || studioAccessBlocked() || ((observed || identified) && observed !== channelId)) {
+      return { ok: false, error: "Studio account, access or video changed." };
+    }
+    if (observed) {
+      identified = true;
+      const matches = collectStudioPageStatusEvents(detectChannelName()).filter(event =>
+        !testType || testType === "all" || !event.explicitTestType || event.explicitTestType === testType);
+      if (matches.length > 1) return { ok: false, error: "Multiple video statuses." };
+      if (matches.length && (!requireRange || (matches[0].runStartText && matches[0].runEndText)) &&
+          location.href === url && detectChannelId() === channelId) {
+        const event = matches[0];
+        return { ok: true, event: { ...event, readMethod: "structured_status",
+          pageIdentity: { url, channelId: observed, videoId: event.videoId } } };
+      }
+    }
+    if (Date.now() >= until) break;
+    await delay(400);
+  } while (Date.now() <= until);
+  return { ok: false, error: identified ? "No distinct test status on the video." : "Studio channel not confirmed." };
 }
 
 function collectStudioPageStatusEvents(channel) {
@@ -451,11 +496,16 @@ function collectStudioPageStatusEvents(channel) {
   const events = [];
   for (const node of queryAllDeep(STATUS_SELECTOR)) {
     if (!isVisible(node) || node.closest("input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox")) continue;
+    const owner = node.closest("[video-id],[data-video-id]");
+    const boundId = owner?.getAttribute("video-id") || owner?.getAttribute("data-video-id");
+    if (boundId && boundId !== videoId) continue;
     const rawText = collapseText(node.innerText || node.textContent || "");
     if (!/^(?:(?:title|thumbnail|a\/b) )?test finished\. ran from .{8,180}? to .{8,180}?\.?$/i.test(rawText) &&
         !/^(?:title |thumbnail )?a\/b test (?:won|performed well for all|inconclusive)\b/i.test(rawText)) continue;
     const type = observedType(rawText, node);
+    const range = rawText.match(/\. ran from (.{8,180}?) to (.{8,180}?)\.?$/i);
     events.push({ source: "studio_page_status", structuredStatus: true, verifiedStatusElement: true, parserVersion: PARSER_VERSION,
+      ...(range ? { runStartText: range[1], runEndText: range[2], timePrecision: /\d:\d\d/.test(rawText) ? "minute" : "day" } : {}),
       notificationId: "page:" + videoId + ":" + (type.testType || "") + ":" + stableTextId(rawText),
       rawText, url: location.href, videoId, channel, channelId, ...type,
       detectedOutcome: detectNotificationOutcome(rawText), observedAt: new Date().toISOString() });

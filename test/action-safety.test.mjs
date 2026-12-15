@@ -89,7 +89,7 @@ test("decision SQL: compare-and-swap, correction, undo, Studio history and match
   };
   const schema = await readFile(new URL("../lib/db.js", import.meta.url), "utf8");
   const init = schema.slice(schema.indexOf("async function initializeSchema()"), schema.indexOf("export function toJson"));
-  await Function("getSql", "let schemaReady; " + init + "return initializeSchema();")(() => sql);
+  await Function("getSql", "let schemaReady; " + init.replaceAll('import("./','import("../lib/') + "return initializeSchema();")(() => sql);
   await db.exec(`
     INSERT INTO logical_tests(test_id, data_quality_flag) VALUES ('test','conflicting_finish_evidence'), ('target','');
     INSERT INTO test_runs(test_run_id,test_id,source_kind,spreadsheet_id,sheet_name,row_number,test_type,status,video_id)

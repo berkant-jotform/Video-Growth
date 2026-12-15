@@ -101,7 +101,12 @@ let watcherOpenPromise = null;
 let connectorJobPromise = null;
 let localScanPromise = null;
 let passivePromise = null;
-const deepScanTabs = new Set();
+let verificationPromise = null;
+let temporaryTab = null;
+const suppressedTabs = new Set();
+const temporaryReady = recoverTemporaryTab();
+let temporaryLane = temporaryReady;
+chrome.tabs.onRemoved?.addListener(tabId => suppressedTabs.delete(tabId));
 
 chrome.runtime.onInstalled.addListener(async () => {
   const settings = await getSettings();
@@ -144,13 +149,18 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
         }).catch(() => {});
       }
     }
-    await processQueuedConnectorJobs().catch((error) => appendDiagnosticLog({
+    const normal = await processQueuedConnectorJobs().catch((error) => appendDiagnosticLog({
       category: "connector_jobs",
       severity: "warning",
       message: "Queued app check could not run",
       context: { error: error.message }
     }));
     await runPassiveCheck("poll").catch(() => {});
+    if (normal?.ok && normal.accepted === false && !normal.jobId) {
+      await pollVideoVerification().catch(() => appendDiagnosticLog({
+        category: "connector_jobs", severity: "warning", message: "Video verification pending; retrying on the next idle poll."
+      }));
+    }
     return;
   }
   if (alarm.name !== "youtube-ab-heartbeat") return;
@@ -171,13 +181,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === "studio-notifications") {
-    if (deepScanTabs.has(sender.tab?.id)) {
-      sendResponse({ ok: true, received: 0 });
-      return false;
-    }
-    prepareSourceEvents(message.events || [], sender.tab)
+    temporaryReady.then(() => suppressedTabs.has(sender.tab?.id)
+      ? { events: [], rejected: 0 }
+      : prepareSourceEvents(message.events || [], sender.tab))
       .then(({ events, rejected }) => rejected ? { ok: false, identityRejected: rejected } :
-        postEvents(events, sender.tab?.url || "", { channelScope: events.length ? [events[0].channel] : [] }))
+        !events.length ? { ok: true, received: 0 } :
+        postEvents(events, sender.tab?.url || "", { channelScope: [events[0].channel] }))
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -570,6 +579,114 @@ function jobProgress(stage, message, percent, channels = [], coverage = []) {
   };
 }
 
+function busyCheckingStudio(includeTab = true) {
+  return Boolean(connectorJobPromise || localScanPromise || studioScrapePromise || watcherOpenPromise ||
+    passivePromise || (includeTab && temporaryTab));
+}
+
+async function pollVideoVerification() {
+  if (verificationPromise || busyCheckingStudio()) return;
+  verificationPromise = verifyOneCase().finally(() => { verificationPromise = null; });
+  return verificationPromise;
+}
+
+function monitoringPrimary(preference, watcherTabs) {
+  return preference || expectedChannel("Jotform", watcherTabs);
+}
+
+async function watchedVideoChannels(watcherTabs) {
+  const primary = monitoringPrimary(await primaryChannel(), watcherTabs);
+  const scope = currentMonitoring(primary, watcherTabs, await collectScrapeTabs(false));
+  if (scope.missingPrimary) return [];
+  return scope.ids.filter(id => /^UC[\w-]{22}$/.test(id) && (id === primary || scope.openIds.includes(id)));
+}
+
+async function verifyOneCase() {
+  const settings = await getSettings();
+  const { connectorId, appUrl } = settings;
+  if (!connectorId || !settings.connectorToken) return;
+  const local = await chrome.storage.local.get(["pendingVerification", "pendingLocalScan", "activeConnectorJob"]);
+  if (local.pendingLocalScan || local.activeConnectorJob) return;
+  const post = body => connectorApi(settings, "/api/connector/verify", { method: "POST", body });
+  let pending = local.pendingVerification;
+  if (pending && (pending.appUrl !== appUrl || pending.body.connectorId !== connectorId ||
+      pending.expiresAt <= Date.now())) {
+    await chrome.storage.local.remove("pendingVerification");
+    pending = null;
+  }
+  if (!pending) {
+    const { watcherTabs } = await fetchConnectorConfig(settings);
+    const channelIds = await watchedVideoChannels(watcherTabs);
+    if (!channelIds.length || busyCheckingStudio()) return;
+    const { job } = await post({ action: "claim", connectorId, channelIds });
+    if (!job) return;
+    const { jobId, caseId, revision, leaseToken, videoId, channelId } = job;
+    const expiresAt = typeof job.expiresAt === "number" ? job.expiresAt : Date.parse(job.expiresAt);
+    if (![jobId, caseId, leaseToken].every(value => typeof value === "string" && value.trim()) ||
+        revision == null || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
+    const body = { action: "complete", connectorId, jobId, leaseToken, caseId, revision, videoId, channelId,
+      status: "unresolved", event: null, error: "Browser interrupted during verification." };
+    pending = { appUrl, expiresAt, body };
+    // If killed mid-read, acknowledge interruption instead of opening another
+    // tab on this lease. The server alone schedules a new attempt.
+    await chrome.storage.local.set({ pendingVerification: pending });
+    const idleLease = () => !busyCheckingStudio(false) && Date.now() < expiresAt;
+    const allowed = async () => idleLease() && (await watchedVideoChannels(watcherTabs)).includes(channelId) && idleLease();
+    if (typeof videoId !== "string" || !/^[\w-]{11}$/.test(videoId) || !channelIds.includes(channelId)) {
+      body.status = "cancelled";
+      body.error = "Invalid or unwatched Studio target.";
+    } else {
+      try {
+        const event = await readTargetVideo({ videoId, channelId, testType: job.testType, expiresAt }, allowed);
+        if (event && await allowed()) {
+          body.status = "verified";
+          body.event = event;
+          delete body.error;
+        } else {
+          body.status = "cancelled";
+          body.error = "Channel closed, check stopped or tab ownership lost.";
+        }
+      } catch (error) {
+        body.error = error.message.slice(0, 250);
+      }
+    }
+    await chrome.storage.local.set({ pendingVerification: pending });
+  }
+  if (pending.expiresAt > Date.now()) {
+    try {
+      await post(pending.body);
+    } catch (error) {
+      if (![400, 404, 409, 410, 422].includes(error.status)) throw error;
+    }
+  }
+  await chrome.storage.local.remove("pendingVerification");
+}
+
+async function readTargetVideo({ videoId, channelId, testType, expiresAt = Infinity }, allowed, onOpen) {
+  if (!/^[\w-]{11}$/.test(videoId) || !/^UC[\w-]{22}$/.test(channelId)) throw new Error("Invalid Studio IDs.");
+  const url = "https://studio.youtube.com/video/" + videoId + "/edit";
+  return withTemporaryTab(url, async (tab, owner) => {
+    await ensureContentScript(tab.id);
+    if (!await allowed() || !untouched(owner, await chrome.tabs.get(tab.id))) return null;
+    const remaining = Math.min(12000, expiresAt - Date.now());
+    if (remaining <= 0) return null;
+    const response = await boundedTabCall(chrome.tabs.sendMessage(tab.id, {
+      type: "verify-studio-video", temporary: true, videoId, channelId, testType,
+      requireRange: Number.isFinite(expiresAt), waitMs: Math.max(0, remaining - 1500)
+    }), remaining);
+    if (!untouched(owner, await chrome.tabs.get(tab.id))) return null;
+    const event = response?.event;
+    if (!response?.ok || event?.verifiedStatusElement !== true || event.structuredStatus !== true ||
+        event.source !== "studio_page_status" || event.videoId !== videoId || event.channelId !== channelId ||
+        event.url !== url || !event.rawText || (event.pageIdentity && (event.pageIdentity.url !== url ||
+          event.pageIdentity.videoId !== videoId || event.pageIdentity.channelId !== channelId)) ||
+        (testType && testType !== "all" && event.explicitTestType && event.explicitTestType !== testType)) {
+      throw new Error(response?.error || "No exact structured video status.");
+    }
+    return event;
+  }, allowed, onOpen);
+}
+
 function jobCompletionMessage(status, coverage) {
   if (status === "cancelled") return "Check stopped safely. Signals already found were retained.";
   const checked = coverage.filter((item) => item.status === "checked").length;
@@ -594,7 +711,7 @@ function requestStudioScrapeGuarded(options = {}) {
       const scanId = crypto.randomUUID();
       const receipts = channelReceipts([], { scanId, scope, watcherTabs });
       await saveStudioScanResults([], { ...options, channelScope, watcherTabs, scope, receipts, scanId,
-        status: "partial", diagnosis: { severity: "warn", code: "partial", message: "Scheduled Studio check failed." } });
+        status: "partial", diagnosis: { severity: "warn", code: "scope", message: "Scheduled Studio check failed." } });
       throw error;
     } finally {
       await chrome.storage.local.remove("studioProgress").catch(() => {});
@@ -672,9 +789,11 @@ async function requestStudioScrape(options = {}) {
   const watcherTabs = remote.watcherTabs || [];
   const tabs = await collectScrapeTabs(runtimeConfig.openYoutubeFallback);
   const automatic = !options.respectClosed && !options.channelScope?.length;
-  const primaryId = automatic || options.respectClosed ? await primaryChannel() : "";
+  const preference = automatic || options.respectClosed ? await primaryChannel() : "";
+  const primaryId = options.passive ? monitoringPrimary(preference, watcherTabs) : preference;
   const personal = currentMonitoring(primaryId, watcherTabs, tabs);
-  const channelScope = normalizeChannels(!automatic ? options.channelScope : primaryId ?
+  const channelScope = normalizeChannels(!automatic ? options.channelScope : options.passive && !primaryId ?
+    personal.openIds.map(id => watcherTabs.find(target => watcherId(target) === id)?.label) : primaryId ?
     [...(personal.missingPrimary ? [primaryId] : []), ...personal.channels] :
     remote.channels?.length ? remote.channels : watcherTabs.length ? watcherTabs.map(item => item.label) : settings.channels);
   const { verificationReceipt } = await chrome.storage.local.get(["verificationReceipt"]);
@@ -705,7 +824,7 @@ async function requestStudioScrape(options = {}) {
       break;
     }
     const batch = ids.slice(index, index + 2);
-    if (!batch.every(id => tabs.some(tab => studioChannelId(tab.url) === id))) batch.splice(1);
+    if (batch[0] === primaryId || !batch.every(id => tabs.some(tab => studioChannelId(tab.url) === id))) batch.splice(1);
     const names = batch.map(id => watcherTabs.find(item => watcherId(item) === id)?.label || id);
     const message = "Checking " + names.join(" and ") + " (" + (index + 1) +
       (batch.length > 1 ? "-" + (index + batch.length) : "") + " of " + ids.length + ")";
@@ -717,22 +836,25 @@ async function requestStudioScrape(options = {}) {
         progress: jobProgress("checking", message, progressPercent(index, channelScope.length), channelScope, current)
       });
     }
-    const outcomes = await Promise.allSettled(batch.map(checkChannel));
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") throw outcome.reason;
-      results.push(...outcome.value);
+    const outcomes = await Promise.allSettled(batch.map(id => checkChannel(id, batch)));
+    for (const [offset, outcome] of outcomes.entries()) {
+      if (outcome.status === "rejected") {
+        results.push({ expectedChannelId: batch[offset], ok: false, error: outcome.reason.message });
+      } else results.push(...outcome.value);
     }
     index += batch.length;
     if (cancelled) break;
   }
 
-  async function checkChannel(id) {
+  async function checkChannel(id, batch) {
     const results = [];
-    const optional = Boolean(primaryId && id !== primaryId);
-    const candidates = tabs.filter(tab => (tab.expectedWatcher?.channelId || studioChannelId(tab.url) ||
-      tab.studioStatus?.channelId) === id);
+    const optional = Boolean((primaryId || options.passive) && id !== primaryId);
+    const candidates = tabs.filter(tab => (studioChannelId(tab.url) || tab.studioStatus?.channelId) === id &&
+      (!optional || tab.url.startsWith("https://studio.youtube.com/")));
     const target = watcherTabs.find(item => watcherId(item) === id);
-    const hasWatcher = candidates.some(tab => tab.expectedWatcher || studioChannelId(tab.url) === id);
+    const hasWatcher = candidates.length > 0;
+    const longerWait = { ...runtimeConfig, waitForRowsMs: Math.max(7000, runtimeConfig.waitForRowsMs),
+      waitAfterOpenMs: Math.max(1800, runtimeConfig.waitAfterOpenMs), accessibleLabelsEnabled: true };
     let read = false;
     let retry;
     for (const tab of candidates) {
@@ -742,11 +864,12 @@ async function requestStudioScrape(options = {}) {
       }
       const result = await captureTab(tab, id, scanOptions);
       results.push(result);
+      if (result.identityConflict || result.cancelled) return results;
       if (!retry && !result.candidates && !result.identityConflict &&
           (result.retryable || (result.captureVerified && result.diagnostics?.readMethod === "unread"))) {
         retry = { tab, result };
       }
-      if (result.captureVerified && ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod)) {
+      if (usableBell(result)) {
         read = true;
         break;
       }
@@ -759,48 +882,57 @@ async function requestStudioScrape(options = {}) {
         row.sleeping || row.timedOut);
     if (allowFresh && !(await connectorJobCancelled(options.connectorJob)) &&
         (!optional || await stillOpen(candidates, id))) {
-      const recovered = await freshDashboardCapture(id, scanOptions);
-      if (recovered) {
-        results.push(recovered);
-        return results;
-      }
+      await retryProgress(id, target, batch);
+      const recovered = await freshDashboardCapture(id, scanOptions, retry ? null : longerWait, async () =>
+        !(await connectorJobCancelled(options.connectorJob)) && (!optional || await stillOpen(candidates, id)));
+      if (!recovered) return results;
+      results.push(recovered);
+      if (usableBell(recovered) || recovered.identityConflict || recovered.cancelled) return results;
     }
     // Try another existing tab first. Never repeat a capture with deliveries,
     // a timed-out menu interaction, or conflicting identity.
     if (!read && retry && !results.some(row => row.expectedChannelId === id && row.candidates) &&
         !(await connectorJobCancelled(options.connectorJob))) {
+      await retryProgress(id, target, batch);
       await delay(350);
       const current = await chrome.tabs.get(retry.tab.id).catch(() => null);
       if (current?.url === retry.tab.url && !current.discarded) {
         const result = await captureTab(current, id, {
           ...scanOptions, repair: retry.result.retryable,
-          runtimeConfig: { ...runtimeConfig, waitForRowsMs: Math.max(7000, runtimeConfig.waitForRowsMs),
-            waitAfterOpenMs: Math.max(1800, runtimeConfig.waitAfterOpenMs), accessibleLabelsEnabled: true }
+          runtimeConfig: longerWait
         });
         if (result.captureVerified || !retry.result.captureVerified) results[results.indexOf(retry.result)] = result;
-        read = result.captureVerified && ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod);
+        if (result.identityConflict || result.cancelled) return results;
+        read = usableBell(result);
       }
     }
     if (!optional && !read && !hasWatcher && !options.openTabsOnly && runtimeConfig.openYoutubeFallback &&
         studioChannelId(target?.url) === id && !(await connectorJobCancelled(options.connectorJob))) {
       try {
         const open = await chrome.tabs.query({ url: "https://studio.youtube.com/*" });
-        const existing = open.find(tab => studioChannelId(tab.url || tab.pendingUrl) === id);
-        if (existing) {
-          results.push(await captureTab(existing, id, scanOptions));
-          return results;
+        let dashboard = open.find(tab => tab.id !== temporaryTab?.tabId && studioChannelId(tab.url || tab.pendingUrl) === id);
+        const fresh = !dashboard;
+        if (fresh) {
+          dashboard = await chrome.tabs.create({ url: "https://studio.youtube.com/channel/" + id, active: false });
+          await saveOwnedWatcher(watcherRecord(dashboard, target));
         }
-        const tab = await chrome.tabs.create({ url: target.url, active: false });
-        const watcher = watcherRecord(tab, target);
-        await saveOwnedWatcher(watcher);
-        results.push(await captureTab({ ...tab, expectedWatcher: watcher }, id, { ...scanOptions, freshChannelId: id }));
+        const first = await captureTab(dashboard, id, { ...scanOptions, freshChannelId: fresh ? id : "" });
+        results.push(first);
+        if (!usableBell(first) && !first.cancelled && !first.candidates && !first.identityConflict &&
+            !first.timedOut && !(await connectorJobCancelled(options.connectorJob))) {
+          await retryProgress(id, target, batch);
+          const current = await chrome.tabs.get(dashboard.id);
+          if (studioChannelId(current.url) === id && !current.discarded && (!fresh || !current.active)) {
+            results.push(await captureTab(current, id, { ...scanOptions, runtimeConfig: longerWait }));
+          }
+        }
       } catch (error) {
         results.push({ expectedChannelId: id, ok: false, error: error.message });
       }
     }
     return results;
   }
-  if (primaryId && automatic && !scopeError) {
+  if ((primaryId || options.passive) && automatic && !scopeError) {
     // A secondary channel closed during capture is not a failed obligation.
     // Preserve any evidence already collected and any actual delivery failures.
     const current = currentMonitoring(primaryId, watcherTabs, await collectScrapeTabs(false));
@@ -811,7 +943,7 @@ async function requestStudioScrape(options = {}) {
         results.some(row => row.expectedChannelId === id && (row.candidates || row.deferred));
     });
   }
-  if (!cancelled && !scopeError && !primaryId && !options.openTabsOnly && shouldDeepScanFallback(results, scanOptions)) {
+  if (!cancelled && !scopeError && !options.passive && !primaryId && !options.openTabsOnly && shouldDeepScanFallback(results, scanOptions)) {
     const deep = await deepScanActiveVideos({ ...scanOptions, limit: 4, reason: "finish-signal-fallback" });
     results.push(...deep.results);
   }
@@ -827,6 +959,16 @@ async function requestStudioScrape(options = {}) {
   await sendHeartbeat({ lastStudioScan: await buildLastStudioScanPayload() }).catch(() => {});
   return { ok: status === "completed", cancelled, status, tabs: results, diagnosis, scope, receipts,
     scanId: context.scanId, runtimeConfigVersion: runtimeConfig.version || "" };
+
+  async function retryProgress(id, target, batch) {
+    const message = "Retrying " + (target?.label || id);
+    await chrome.storage.local.set({ studioProgress: { message, scanId: context.scanId, channels: batch, retryingId: id } });
+  }
+}
+
+function usableBell(result) {
+  return result.captureVerified && !result.identityConflict && !result.diagnostics?.truncated &&
+    ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod);
 }
 
 async function stillOpen(candidates, id) {
@@ -849,29 +991,113 @@ async function boundedTabCall(promise, timeout = 3000) {
   }
 }
 
-// One clean Studio document replaces a second toggle of the same unread bell.
-// Never navigate, reload, activate, or close a user's existing Studio tab.
-async function freshDashboardCapture(id, options) {
-  const url = "https://studio.youtube.com/channel/" + id;
-  const activated = new Set();
-  const onActivated = info => activated.add(info.tabId);
-  chrome.tabs.onActivated.addListener(onActivated);
-  let tab;
+function untouched(owner, tab) {
+  return Boolean(tab && !owner.lost && owner.tabId === tab.id && !tab.active && !tab.pinned && !tab.audible &&
+    tab.windowId === owner.windowId && tab.url === owner.url && (!tab.pendingUrl || tab.pendingUrl === owner.url) &&
+    (!owner.lastAccessed || owner.lastAccessed === tab.lastAccessed));
+}
+
+function watchOwnership(owner) {
+  const release = tabId => {
+    if (owner.tabId !== tabId) return;
+    owner.lost = true;
+    chrome.storage.session?.remove("temporaryStudioTab").catch(() => {});
+  };
+  const activated = info => release(info.tabId);
+  const updated = (tabId, change) => {
+    if (change.pinned || change.audible || (change.url && change.url !== owner.url) ||
+        (owner.ready && change.status === "loading")) release(tabId);
+  };
+  chrome.tabs.onActivated?.addListener(activated);
+  chrome.tabs.onUpdated.addListener(updated);
+  chrome.tabs.onDetached?.addListener(release);
+  return () => {
+    chrome.tabs.onActivated?.removeListener(activated);
+    chrome.tabs.onUpdated.removeListener?.(updated);
+    chrome.tabs.onDetached?.removeListener(release);
+  };
+}
+
+async function closeUntouched(owner) {
+  const tab = await chrome.tabs.get(owner.tabId).catch(() => null);
+  if (untouched(owner, tab)) await chrome.tabs.remove(owner.tabId).catch(() => {});
+}
+
+// A persisted tab ID alone is not ownership. Session storage survives worker
+// suspension, and the isolated-world marker dies with the original document.
+async function recoverTemporaryTab() {
+  if (!chrome.storage.session) return;
+  let stop;
   try {
-    tab = await chrome.tabs.create({ url, active: false });
-    if (!tab?.id || tab.active) return null;
-    return await captureTab(tab, id, { ...options, freshChannelId: id });
+    const { temporaryStudioTab: owner } = await chrome.storage.session.get(["temporaryStudioTab"]);
+    if (!owner?.tabId || !owner.nonce) return;
+    suppressedTabs.add(owner.tabId);
+    stop = watchOwnership(owner);
+    const current = await chrome.tabs.get(owner.tabId);
+    if (!untouched(owner, current) || current.discarded || current.frozen) return;
+    const [probe] = await boundedTabCall(chrome.scripting.executeScript({
+      target: { tabId: owner.tabId }, func: () => globalThis.__abTemporaryDocument
+    }));
+    if (probe?.result === owner.nonce) await closeUntouched(owner);
   } catch {
-    return null;
+    // Never close an unverifiable document.
   } finally {
-    if (tab?.id) {
-      const current = await chrome.tabs.get(tab.id).catch(() => null);
-      if (current && !activated.has(tab.id) && !current.active && !current.pinned && !current.audible &&
-          current.windowId === tab.windowId && current.url === url && (!current.pendingUrl || current.pendingUrl === url)) {
-        await chrome.tabs.remove(tab.id).catch(() => {});
+    stop?.();
+    await chrome.storage.session.remove("temporaryStudioTab").catch(() => {});
+  }
+}
+
+function withTemporaryTab(url, read, allowed = async () => true, onOpen) {
+  const operation = temporaryLane.then(async () => {
+    if (!await allowed()) return null;
+    const tab = await chrome.tabs.create({ url, active: false });
+    if (!tab?.id) throw new Error("Studio did not open.");
+    const owner = { tabId: tab.id, url, windowId: tab.windowId, lastAccessed: tab.lastAccessed,
+      nonce: crypto.randomUUID(), lost: Boolean(tab.active || tab.pinned) };
+    temporaryTab = owner;
+    suppressedTabs.add(tab.id);
+    const stop = watchOwnership(owner);
+    try {
+      onOpen?.();
+      await chrome.storage.session?.set({ temporaryStudioTab: owner });
+      const current = await waitForTabReady(tab.id, 15000);
+      if (!current) throw new Error("Studio did not finish loading.");
+      if (!untouched(owner, current)) {
+        owner.lost = true;
+        return null;
       }
+      owner.ready = true;
+      if (chrome.storage.session) {
+        await boundedTabCall(chrome.scripting.executeScript({
+          target: { tabId: tab.id }, args: [owner.nonce],
+          func: nonce => { globalThis.__abTemporaryDocument = nonce; }
+        }));
+      }
+      if (owner.lost || !await allowed()) return null;
+      return await read(current, owner);
+    } finally {
+      await closeUntouched(owner).catch(() => {});
+      stop();
+      temporaryTab = null;
+      await chrome.storage.session?.remove("temporaryStudioTab").catch(() => {});
     }
-    chrome.tabs.onActivated.removeListener(onActivated);
+  });
+  temporaryLane = operation.catch(() => {});
+  return operation;
+}
+
+async function freshDashboardCapture(id, options, retryConfig, allowed) {
+  const url = "https://studio.youtube.com/channel/" + id;
+  try {
+    return await withTemporaryTab(url, async (tab, owner) => {
+      const fresh = { ...options, owner, freshChannelId: id };
+      const first = await captureTab(tab, id, fresh);
+      if (!retryConfig || usableBell(first) || first.identityConflict || first.cancelled ||
+          first.candidates || first.timedOut || owner.lost || !await allowed()) return first;
+      return captureTab(tab, id, { ...fresh, runtimeConfig: retryConfig, repair: first.retryable });
+    }, allowed);
+  } catch (error) {
+    return { expectedChannelId: id, ok: false, error: error.message };
   }
 }
 
@@ -883,21 +1109,35 @@ async function captureTab(tab, expectedChannelId, options) {
       throw new Error("Studio tab is sleeping.");
     }
     const fresh = options.freshChannelId === expectedChannelId;
+    const originalUrl = tab.url || tab.pendingUrl;
     const currentTab = await waitForTabReady(tab.id, fresh ? 15000 : 8000);
     if (!currentTab || currentTab.discarded || currentTab.frozen ||
+        (!fresh && currentTab.url !== originalUrl) || (currentTab.pendingUrl && currentTab.pendingUrl !== currentTab.url) ||
+        (options.owner && !untouched(options.owner, currentTab)) ||
         channelIdentityConflict(expectedChannelId, [], currentTab.url) ||
         !/^https:\/\/(studio|www)\.youtube\.com\//.test(currentTab.url)) {
+      result.identityConflict = Boolean(currentTab && currentTab.url !== originalUrl);
       throw new Error("Studio tab changed or is unavailable.");
     }
     if (fresh && (studioChannelId(currentTab.url) !== expectedChannelId || currentTab.active)) {
       throw new Error("Background Studio page changed.");
     }
+    const captureUrl = currentTab.url;
     await ensureContentScript(tab.id, options.repair);
+    const before = await chrome.tabs.get(tab.id);
+    if (before.url !== captureUrl || (before.pendingUrl && before.pendingUrl !== before.url) ||
+        (options.owner && !untouched(options.owner, before))) {
+      result.identityConflict = true;
+      throw new Error("Studio tab changed before reading.");
+    }
+    if (options.owner?.lost || await connectorJobCancelled(options.connectorJob)) {
+      return { ...result, ok: false, cancelled: true };
+    }
     const config = options.runtimeConfig || DEFAULT_RUNTIME_CONFIG;
     const timeout = 10_000 + config.waitAfterOpenMs + config.waitForRowsMs + config.scrollRounds * config.scrollDelayMs;
     const response = await boundedTabCall(chrome.tabs.sendMessage(tab.id, {
       type: "scrape-studio-notifications", runtimeConfig: config, collectWitness: options.collectWitness === true,
-      freshChannelId: fresh ? expectedChannelId : ""
+      freshChannelId: fresh ? expectedChannelId : "", expectedChannelId, temporary: Boolean(options.owner)
     }), timeout);
     if (!response) throw new Error("No receiving end for Studio capture.");
     const { witness, ...diagnostics } = response?.diagnostics || {};
@@ -906,15 +1146,19 @@ async function captureTab(tab, expectedChannelId, options) {
     result.candidates = events.length;
     const current = await chrome.tabs.get(tab.id);
     const observed = diagnostics.channelId;
-    if (!expectedChannelId || !observed || observed !== expectedChannelId ||
+    if ((options.owner && !untouched(options.owner, current)) || current.url !== captureUrl ||
+        (current.pendingUrl && current.pendingUrl !== current.url) ||
+        !expectedChannelId || (observed && observed !== expectedChannelId) ||
         channelIdentityConflict(expectedChannelId, [observed], current.url) ||
         events.some(event => event.channelId !== observed)) {
       result.identityConflict = true;
       throw new Error("The observed Studio channel does not match the requested channel.");
     }
-    if (!response.ok || !Array.isArray(response.events) || diagnostics.url !== current.url) {
+    if (!observed || !response.ok || !Array.isArray(response.events) || diagnostics.url !== current.url) {
+      result.identityConflict = /sign-in|channel changed|wrong channel|no verified channel/i.test(response.error || "");
       throw new Error(response?.error || "Studio page changed or capture was incomplete.");
     }
+    if (await connectorJobCancelled(options.connectorJob)) return { ...result, ok: false, cancelled: true };
     const { events: verified, rejected } = await prepareSourceEvents(events, current, options.watcherTabs);
     if (rejected) throw new Error("Unverified channel or page-status evidence.");
     result.captureVerified = true;
@@ -949,9 +1193,18 @@ async function saveStudioScanResults(results, options = {}) {
   let passiveMonitor;
   if (options.passive) {
     const previous = (await chrome.storage.local.get(["passiveMonitor"])).passiveMonitor;
-    passiveMonitor = { checkedAt: Date.now(), ...passiveHealth(previous, options.receipts, options.diagnosis.code === "scope") };
+    passiveMonitor = { checkedAt: Date.now(), ...passiveHealth(previous, options.receipts,
+      options.diagnosis.code === "scope" || !options.receipts.length) };
+  }
+  const { verifiedBellTimes = {} } = await chrome.storage.local.get(["verifiedBellTimes"]);
+  for (const receipt of options.receipts) {
+    if (receipt.committed && receipt.readVerified && receipt.scope?.testType === "all" &&
+        options.status !== "cancelled" && receipt.expectedChannelId === receipt.observedChannelId) {
+      verifiedBellTimes[receipt.expectedChannelId] = receipt.checkedAt;
+    }
   }
   await chrome.storage.local.set({
+    verifiedBellTimes,
     ...(passiveMonitor ? { passiveMonitor } : {}),
     lastStudioScanAt: new Date().toISOString(),
     lastStudioScanResult: {
@@ -997,7 +1250,9 @@ function scanScopeSummary(options = {}) {
 }
 
 async function collectScrapeTabs(includeYoutube) {
-  const studioTabs = await chrome.tabs.query({ url: "https://studio.youtube.com/*" });
+  await temporaryReady;
+  const studioTabs = (await chrome.tabs.query({ url: "https://studio.youtube.com/*" }))
+    .filter(tab => tab.id !== temporaryTab?.tabId);
   if (includeYoutube) {
     // YouTube home is only useful if its account controls expose an exact ID.
     const fallback = await getNotificationWatcherTab();
@@ -1507,9 +1762,8 @@ function isWatcherTargetOpen(target, openStudioUrls) {
 
 async function openNotificationPage({ active = true } = {}) {
   const existing = await getNotificationWatcherTab();
-  if (existing?.id) {
-    const update = isUnavailableNotificationUrl(existing.url) ? { active, url: NOTIFICATION_WATCHER_URL } : { active };
-    const tab = await chrome.tabs.update(existing.id, update);
+  if (existing?.id && !isUnavailableNotificationUrl(existing.url)) {
+    const tab = active ? await chrome.tabs.update(existing.id, { active }) : existing;
     await chrome.storage.local.set({ notificationWatcherTabId: existing.id });
     return { ok: true, reused: true, tabId: existing.id, url: tab.url || existing.url || NOTIFICATION_WATCHER_URL };
   }
@@ -1517,7 +1771,7 @@ async function openNotificationPage({ active = true } = {}) {
   const youtubeTabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
   const reusable = youtubeTabs.find((tab) => !isUnavailableNotificationUrl(tab.url));
   if (reusable?.id) {
-    await chrome.tabs.update(reusable.id, { active });
+    if (active) await chrome.tabs.update(reusable.id, { active });
     await chrome.storage.local.set({ notificationWatcherTabId: reusable.id });
     return { ok: true, reused: true, tabId: reusable.id, url: reusable.url || NOTIFICATION_WATCHER_URL };
   }
@@ -1606,46 +1860,36 @@ async function deepScanActiveVideos(options = {}) {
     (!options.testTypeScope || options.testTypeScope === "all" || run.testType === options.testTypeScope) &&
     allowed.has(expectedChannel(run.channel, watcherTabs)) &&
     (!run.youtubeChannelId || run.youtubeChannelId === expectedChannel(run.channel, watcherTabs)) &&
-    run.studioUrl?.startsWith("https://studio.youtube.com/video/" + run.videoId + "/")
+    /^[\w-]{11}$/.test(run.videoId)
   )).slice(0, limit);
-  const opened = [];
+  let opened = 0;
   const results = [];
 
   for (const target of targets) {
+    if (await connectorJobCancelled(options.connectorJob)) break;
+    const channelId = expectedChannel(target.channel, watcherTabs);
+    const channel = watcherTabs.find(item => watcherId(item) === channelId)?.label || target.channel;
+    const item = { videoId: target.videoId, channel, title: target.videoTitle, expectedChannelId: channelId };
     try {
-      const tab = await chrome.tabs.create({ url: target.studioUrl, active: false });
-      deepScanTabs.add(tab.id);
-      opened.push({ tabId: tab.id, videoId: target.videoId, channel: target.channel, title: target.videoTitle });
-    } catch (error) {
-      results.push({ ok: false, videoId: target.videoId, error: error.message });
-    }
-  }
-
-  if (opened.length) await delay(5000);
-
-  for (const item of opened) {
-    try {
-      if (await connectorJobCancelled(options.connectorJob)) break;
-      const tab = await chrome.tabs.get(item.tabId);
-      const response = await captureTab(tab, expectedChannel(item.channel, watcherTabs), { ...options, channelScope, watcherTabs });
-      results.push({ ...item, ...response });
+      const event = await readTargetVideo({ ...target, channelId, testType: options.testTypeScope },
+        async () => !await connectorJobCancelled(options.connectorJob), () => { opened++; });
+      if (!event || await connectorJobCancelled(options.connectorJob)) {
+        results.push({ ...item, ok: false, cancelled: true });
+        break;
+      }
+      const delivery = await postEvents([{ ...event, channel, channelIdentitySource: "observed_studio",
+        channelIdentityConfidence: "exact" }], event.url, { ...options, channelScope: [channel] });
+      results.push({ ...item, ...delivery, candidates: 1, diagnostics: { channelId, readMethod: "structured_status" } });
     } catch (error) {
       results.push({ ...item, ok: false, error: error.message });
     }
-  }
-
-  await delay(500);
-  const tabIds = opened.map((item) => item.tabId).filter(Boolean);
-  if (tabIds.length) {
-    await chrome.tabs.remove(tabIds).catch(() => {});
-    for (const id of tabIds) deepScanTabs.delete(id);
   }
 
   const received = results.reduce((sum, item) => sum + Number(item.received || item.inserted || 0), 0);
   await chrome.storage.local.set({
     lastDeepScanAt: new Date().toISOString(),
     lastDeepScanCount: targets.length,
-    lastDeepScanResult: { opened: opened.length, scanned: results.length, received }
+    lastDeepScanResult: { opened, scanned: results.length, received }
   });
 
   return {
@@ -1653,7 +1897,7 @@ async function deepScanActiveVideos(options = {}) {
     limit,
     reason: options.reason || "",
     candidates: activeTests.length,
-    opened: opened.length,
+    opened,
     scanned: results.length,
     received,
     results
@@ -1693,7 +1937,8 @@ async function sendHeartbeat(extraPayload = {}) {
     });
     return payload;
   });
-  const studioTabs = await chrome.tabs.query({ url: "https://studio.youtube.com/*" });
+  const studioTabs = (await chrome.tabs.query({ url: "https://studio.youtube.com/*" }))
+    .filter(tab => tab.id !== temporaryTab?.tabId);
   const youtubeTabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
   const notificationWatcherTab = await getNotificationWatcherTab();
   const studioTabDetails = await collectStudioTabDetails(studioTabs);
@@ -2063,11 +2308,10 @@ function splitChannels(value) {
 function uniqueStudioTargets(activeTests) {
   const map = new Map();
   for (const run of activeTests) {
-    if (!run?.studioUrl || !run.videoId) continue;
+    if (!run?.videoId) continue;
     if (map.has(run.videoId)) continue;
     map.set(run.videoId, {
       videoId: run.videoId,
-      studioUrl: run.studioUrl,
       channel: run.channel || "",
       videoTitle: run.videoTitle || ""
     });

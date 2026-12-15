@@ -17,7 +17,7 @@ export function scheduleWindow(now) {
   };
 }
 
-export function scheduleStatus({ now = new Date(), configured, receipt, lastScan, preference }) {
+export function scheduleStatus({ now = new Date(), configured, receipt, lastScan, preference, backlog }) {
   const window = scheduleWindow(now);
   const time = now.getTime();
   const due = time >= Date.parse(window.end);
@@ -35,6 +35,7 @@ export function scheduleStatus({ now = new Date(), configured, receipt, lastScan
     lastCompletedAt: receipt?.completedAt || "",
     lastScanStatus: lastScan?.status || "",
     delivery: receipt?.delivery || null,
+    backlog: backlog || null,
     legacyPreference: preference && preference !== window.local.slice(0, 5) ? preference : ""
   };
 }
@@ -42,18 +43,24 @@ export function scheduleStatus({ now = new Date(), configured, receipt, lastScan
 export async function readScheduleStatus(sql, config) {
   const [row] = await sql`
     SELECT (SELECT value::jsonb FROM app_settings WHERE key = ${receiptKey}) AS receipt,
+      (SELECT json_build_object(
+        'waiting', count(*) FILTER (WHERE status IN ('pending','checking','sending')),
+        'oldest', min(created_at) FILTER (WHERE status IN ('pending','checking','sending')),
+        'uncertain', count(*) FILTER (WHERE status = 'uncertain'),
+        'failed', count(*) FILTER (WHERE status = 'failed'))
+        FROM alert_outbox WHERE status IN ('pending','checking','sending','uncertain','failed')) AS backlog,
       (SELECT json_build_object('started_at', started_at, 'status', status)
        FROM scan_runs WHERE actor_name = 'vercel-cron' ORDER BY started_at DESC LIMIT 1) AS scan
   `;
   return scheduleStatus({
-    configured: Boolean(process.env.CRON_SECRET?.trim()), receipt: row.receipt,
+    configured: Boolean(process.env.CRON_SECRET?.trim()), receipt: row.receipt, backlog: row.backlog,
     lastScan: row.scan, preference: config.dailyDigestTimeLocal
   });
 }
 
 // One bounded key, owned by the cron route. Never retry an ambiguous external
 // delivery automatically: the provider might have accepted it before a timeout.
-export async function scheduledDigest({ sql, runScan, sendDigestBatch, now = new Date() }) {
+export async function scheduledDigest({ sql, runScan, sendDigestBatch, drainAlerts, now = new Date() }) {
   const window = scheduleWindow(now);
   if (now.getTime() < Date.parse(window.start)) return { ok: true, skipped: "before_window" };
   const claim = { day: window.day, startedAt: now.toISOString(), status: "running" };
@@ -66,6 +73,8 @@ export async function scheduledDigest({ sql, runScan, sendDigestBatch, now = new
   if (!acquired.length) return { ok: true, skipped: "already_claimed" };
   let scan;
   let notifications;
+  // Existing delivery work must not depend on the outcome of the next sheet scan.
+  if (drainAlerts) await drainAlerts().catch(() => {});
   try {
     scan = await runScan({ actorName: "vercel-cron" });
     if (scan.ok && !scan.partialScan) notifications = await sendDigestBatch();

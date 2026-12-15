@@ -1,9 +1,10 @@
-export const EXTENSION_VERSION = "2.1.4";
+export const EXTENSION_VERSION = "2.2.0";
 export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({
   channelReceipts: true,
   structuredStatus: true,
+  targetedVerification: true,
   durableJobs: true,
   acknowledgedOutbox: true,
   ownedWatchers: true,
@@ -249,7 +250,7 @@ export function channelReceipts(tabs, { scanId, jobId = "", scope, watcherTabs, 
       (tab.expectedChannelId || tab.diagnostics?.channelId) === expectedChannelId);
     const verified = related.filter(tab => !tab.identityConflict &&
       tab.diagnostics?.channelId === expectedChannelId && !tab.cancelled);
-    const read = verified.find(tab => (tab.ok === true || tab.captureVerified === true) &&
+    const read = verified.find(tab => !tab.diagnostics?.truncated && (tab.ok === true || tab.captureVerified === true) &&
       ["empty", "rows", "accessibility"].includes(tab.diagnostics?.readMethod));
     const evidence = read || verified[0] || related[0];
     const observedChannelId = evidence?.diagnostics?.channelId || "";
@@ -262,7 +263,7 @@ export function channelReceipts(tabs, { scanId, jobId = "", scope, watcherTabs, 
     const failure = verified.find(tab => tab.ok === false && !tab.deferred && tab.candidates);
     const unaccounted = verified.some(tab => tab.candidates > 0 &&
       tab.candidates !== (tab.accepted || 0) + (tab.duplicate || 0) + (tab.ignored || 0) + (tab.deferred || 0));
-    const truncated = verified.some(tab => tab.diagnostics?.truncated);
+    const truncated = !read && verified.some(tab => tab.diagnostics?.truncated);
     const committed = Boolean(read && !deferred && !failure && !unaccounted && !truncated);
     const status = committed ? "checked" : !expectedChannelId ? "error" : !related.length ? "missing" :
       !verified.length || failure || (!read && evidence?.ok === false) ? "error" : "partial";

@@ -1,15 +1,15 @@
-import { requireSession } from "@/lib/auth.js";
+import { requireSensitiveAdmin, auditAdmin, adminError, adminJson } from "@/lib/sensitive-admin.js";
 import { browserDigest } from "@/lib/notifications.js";
-import { errorJson, json } from "@/lib/http.js";
 
 export const runtime = "nodejs";
 
 export async function POST(request) {
   try {
-    await requireSession();
+    const session = await requireSensitiveAdmin(request);
     const body = await request.json().catch(() => ({}));
+    auditAdmin(session, "notification.preview");
     const digest = await browserDigest(body?.profileId);
-    return json({
+    return adminJson({
       ok: true,
       browserNotification: {
         title: digest.subject,
@@ -18,6 +18,6 @@ export async function POST(request) {
       digest: { summary: digest.summary }
     });
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }

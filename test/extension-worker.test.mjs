@@ -27,13 +27,13 @@ function storage(data) {
 }
 
 // Evaluate the actual service worker with isolated Chrome storage and no network.
-function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, config = {}, profile = {}, clock = Date, primaryId = "" } = {}) {
+function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, verify, session, config = {}, profile = {}, clock = Date, primaryId = "" } = {}) {
   const requests = [];
   const noop = { addListener() {} };
   const runtime = { getURL: file => "chrome-extension://fixture/" + file, onStartup: noop, onInstalled: { addListener(fn) { runtime.install = fn; } },
     onMessage: { addListener(fn) { runtime.dispatch = fn; } } };
   const chrome = {
-    storage: { local: storage(local), sync: storage({ appUrl: "https://example.invalid", connectorId: "device" }) },
+    storage: { local: storage(local), session: session && storage(session), sync: storage({ appUrl: "https://example.invalid", connectorId: "device" }) },
     runtime, alarms: { onAlarm: { addListener(fn) { runtime.alarm = fn; } }, get: async () => null, create() {} },
     tabs: { onUpdated: noop, get: async tabId => tabs.find(tab => tab.id === tabId),
       query: async ({ url }) => String(url).startsWith("https://studio.") ? tabs : [],
@@ -50,10 +50,11 @@ function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jo
       if (target === "chrome-extension://fixture/monitoring.json") return {ok:true,json:async()=>({primaryId})};
       const path = new URL(target).pathname;
       const body = JSON.parse(init.body || "{}");
-      requests.push({ path, body });
+      requests.push({ path, body, headers: init.headers, method: init.method });
       const payload = path.endsWith("/events") ? await send(body) :
         path.endsWith("/config") ? { ok: true, channels: ["Apps"], watcherTabs, ...config } :
         path.endsWith("/runtime-config") ? { ok: true, runtimeConfig: profile } :
+        path.endsWith("/verify") ? await verify?.(body) ?? { ok: true, job: null } :
         path.includes("/jobs/") ? await jobs(path, body) : { ok: true };
       return { ok: !payload?.httpError, status: payload?.httpError || 200, json: async () => payload };
     }
@@ -260,6 +261,226 @@ const captured = { ok: true, events: [event], diagnostics: { url, channelId: id,
 const heartbeat = { name: "youtube-ab-heartbeat" };
 const poll = { name: "youtube-ab-command-poll" };
 const noJob = () => ({ ok: true, job: null });
+const verifyJob = { jobId: "video-job", caseId: "case", revision: 4, leaseToken: "lease",
+  videoId: "abcdefghijk", channelId: id, expiresAt: "2099-01-01T00:00:00Z" };
+const editUrl = "https://studio.youtube.com/video/abcdefghijk/edit";
+const pageEvent = { ...event, source: "studio_page_status", structuredStatus: true, verifiedStatusElement: true,
+  videoId: verifyJob.videoId, url: editUrl, rawText: "Test finished. Ran from March 11, 2026 to March 20, 2026." };
+
+function verificationWorker({ job = verifyJob, local = {}, complete, read, tabs = [secondary], ...options } = {}) {
+  const created = [], closed = [], activated = new Set(), updated = new Set();
+  local.passiveMonitor = { checkedAt: Date.now() };
+  const w = worker({ tabs, local, config: personalConfig, jobs: noJob,
+    verify: body => body.action === "claim" ? { ok: true, job } : complete?.(body) || { ok: true }, ...options });
+  const listeners = set => ({ addListener: fn => set.add(fn), removeListener: fn => set.delete(fn) });
+  w.chrome.tabs.onActivated = listeners(activated);
+  w.chrome.tabs.onUpdated = listeners(updated);
+  w.chrome.tabs.create = async data => {
+    const temp = { ...tab, ...data, id: 100 + created.length, windowId: 4 };
+    created.push(temp);
+    tabs.push(temp);
+    return temp;
+  };
+  w.chrome.tabs.remove = async tabId => {
+    closed.push(tabId);
+    tabs.splice(tabs.findIndex(t => t.id === tabId), 1);
+  };
+  w.chrome.tabs.sendMessage = async (tabId, message) => {
+    const current = tabs.find(t => t.id === tabId);
+    if (message.type === "studio-tab-status") return {};
+    return read ? read({ w, current, message, activated, updated }) : { ok: true, event: pageEvent };
+  };
+  return { w, created, closed, pollOnce: () => w.chrome.runtime.alarm(poll),
+    calls: () => w.requests.filter(r => r.path.endsWith("/verify")).map(r => r.body) };
+}
+
+test("idle poll prioritizes normal jobs, claims only primary and open watched IDs, never auto-posts a temporary capture", async () => {
+  const config = { watcherTabs: [...personalConfig.watcherTabs, { label: "Closed", url: url.slice(0,-1) + "9" }] };
+  const messages = [];
+  const v = verificationWorker({ config, tabs: [secondary, { ...secondary, id: 3 }],
+    job: { ...verifyJob, url: "https://example.invalid/ignore" }, read: async ({ w, message, current }) => {
+      messages.push(message.type);
+      await new Promise(resolve => w.dispatch({ type: "studio-notifications", events: [pageEvent] }, { tab: current }, resolve));
+      return { ok: true, event: pageEvent };
+    } });
+  await v.pollOnce();
+  assert.equal(v.w.requests[0].path, "/api/connector/jobs/claim");
+  assert.equal(v.w.requests[0].body.capabilities.targetedVerification, true);
+  const [claim, done] = v.calls();
+  assert.deepEqual(claim, { action: "claim", connectorId: "device", channelIds: [id, other] });
+  const { expiresAt, ...identity } = verifyJob;
+  assert.deepEqual(done, { ...identity, connectorId: "device", action: "complete", status: "verified", event: pageEvent });
+  assert.ok(v.w.requests.filter(r => r.path.endsWith("/verify")).every(r =>
+    r.method === "POST" && r.headers.Authorization === "Bearer fixture"));
+  assert.deepEqual(messages, ["verify-studio-video"]);
+  assert.deepEqual(v.created.map(t => [t.url,t.active]), [[editUrl,false]]);
+  assert.deepEqual(v.closed, [100]);
+  assert.equal(v.w.requests.some(r => r.path.endsWith("/events")), false);
+  assert.equal(v.w.local.pendingVerification, undefined);
+});
+
+test("a normal job or a busy local check prevents a verification claim", async () => {
+  const normal = verificationWorker({ tabs: [tab], read: () => emptyBell(tab),
+    jobs: (_, body) => ({ ok: true, job: { jobId: "normal", channels: ["Jotform"], status: body.status || "running" } }) });
+  await normal.pollOnce();
+  assert.deepEqual(normal.calls(), []);
+  const busy = verificationWorker({ tabs: [tab], read: () => emptyBell(tab) });
+  const local = busy.w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true });
+  await busy.w.pollVideoVerification();
+  await local;
+  assert.deepEqual(busy.calls(), []);
+});
+
+test("verification rejects bell, wrong account, unrelated video, missing element and invalid or closed targets", async () => {
+  for (const changed of [{ source: "studio_notification" }, { channelId: other }, { videoId: "xxxxxxxxxxx" },
+    { verifiedStatusElement: false }, { url }, { pageIdentity: { url: editUrl, channelId: other } }]) {
+    const v = verificationWorker({ read: () => ({ ok: true, event: { ...pageEvent, ...changed } }) });
+    await v.pollOnce();
+    assert.equal(v.calls()[1].status, "unresolved");
+    assert.equal(v.calls()[1].event, null);
+  }
+  for (const changed of [{ videoId: "../bad-path" }, { channelId: other }, { expiresAt: "2000-01-01" }]) {
+    const v = verificationWorker({ tabs: [tab], job: { ...verifyJob, ...changed } });
+    await v.pollOnce();
+    assert.equal(v.created.length, 0);
+    assert.ok(!v.calls()[1] || v.calls()[1].status === "cancelled");
+  }
+});
+
+test("offline completion replays the exact lease on a new worker without repeating the read", async () => {
+  const local = {};
+  const first = verificationWorker({ local, complete: () => { throw new Error("offline"); } });
+  await first.pollOnce();
+  assert.equal(local.pendingVerification.body.status, "verified");
+  const next = verificationWorker({ local });
+  await next.pollOnce();
+  assert.deepEqual(next.calls(), [first.calls()[1]]);
+  assert.deepEqual(next.created, []);
+  assert.equal(local.pendingVerification, undefined);
+});
+
+test("a takeover or a navigation away and back forfeits closure and any verification", async () => {
+  for (const action of ["activate", "pin", "navigate", "reload"]) {
+    const v = verificationWorker({ read: ({ current, activated, updated }) => {
+      if (action === "activate") for (const fn of activated) fn({ tabId: current.id });
+      else for (const fn of updated) fn(current.id, action === "pin" ? { pinned: true } :
+        action === "reload" ? { status: "loading" } : { url: "https://accounts.google.com/" });
+      return { ok: true, event: pageEvent };
+    } });
+    await v.pollOnce();
+    assert.deepEqual(v.closed, []);
+    assert.equal(v.calls()[1].status, "cancelled");
+    assert.equal(v.calls()[1].event, null);
+  }
+});
+
+test("fresh dashboard failure or unread response continues to longer existing-tab retry", async () => {
+  for (const fail of ["unread", "exception", "not-ready"]) {
+    const reads = [];
+    const v = verificationWorker({ tabs: [tab], profile: { openYoutubeFallback: true },
+      read: ({ current, message }) => {
+        reads.push([current.id, message.runtimeConfig.waitForRowsMs]);
+        if (current.id === 100 && fail === "exception") throw new Error("Transient failure");
+        if (current.id === 100 && fail === "not-ready") return { ok: false, error: "Still loading" };
+        return reads.length === 3 ? emptyBell(current) : unread;
+      } });
+    const scan = await v.w.requestStudioScrapeGuarded({ passive: true });
+    assert.deepEqual(reads, [[1,4500],[100,4500],[1,7000]]);
+    assert.equal(scan.receipts[0].committed, true);
+    assert.deepEqual(v.closed, [100]);
+  }
+});
+
+test("a sleeping source leaves the longer retry on one owned dashboard", async () => {
+  const reads = [];
+  const v = verificationWorker({ tabs: [{ ...tab, discarded: true }], profile: { openYoutubeFallback: true },
+    read: ({ current, message }) => {
+      reads.push([current.id, message.runtimeConfig.waitForRowsMs]);
+      return reads.length === 2 ? emptyBell(current) : unread;
+    } });
+  const scan = await v.w.requestStudioScrapeGuarded({ passive: true });
+  assert.deepEqual(reads, [[100,4500],[100,7000]]);
+  assert.equal(scan.receipts[0].committed, true);
+  assert.deepEqual(v.closed, [100]);
+});
+
+test("restart cleans only the marked, untouched original document and acknowledges interruption once", async () => {
+  for (const changed of ["none", "reused", "activated", "pinned", "navigating"]) {
+    const owner = { tabId: 99, url: editUrl, windowId: 8, nonce: "original", lastAccessed: 10 };
+    const current = { ...tab, ...owner, id: 99, active: false };
+    if (changed === "activated") current.lastAccessed++;
+    if (changed === "pinned") current.pinned = true;
+    if (changed === "navigating") current.pendingUrl = url;
+    const session = { temporaryStudioTab: owner };
+    const { expiresAt, ...identity } = verifyJob;
+    const body = { ...identity, action: "complete", connectorId: "device", event: null, status: "unresolved" };
+    const local = { pendingVerification: { appUrl: "https://example.invalid", body, expiresAt: Date.parse(expiresAt) } };
+    const v = verificationWorker({ local, session, tabs: [current] });
+    v.w.chrome.scripting.executeScript = async () => [{ result: changed === "reused" ? "different" : owner.nonce }];
+    await v.pollOnce();
+    assert.deepEqual(v.closed, changed === "none" ? [99] : []);
+    assert.deepEqual(v.calls(), [body]);
+    assert.deepEqual(v.created, []);
+    assert.equal(session.temporaryStudioTab, undefined);
+  }
+});
+
+test("deep scans serialize editor reads, ignore supplied URLs and never count a page status as a bell", async () => {
+  const activeTests = [verifyJob.videoId, "ZYXWVUTSRQP"].map(videoId =>
+    ({ channel: "Jotform", youtubeChannelId: id, videoId, studioUrl: "https://example.invalid/" }));
+  const tabs = [tab];
+  const observed = [];
+  const v = verificationWorker({ tabs, config: { ...personalConfig, activeTests }, read: ({ message, current }) => {
+    observed.push([message.type, tabs.length]);
+    return { ok: true, event: { ...pageEvent, videoId: message.videoId, url: current.url } };
+  } });
+  const result = await v.w.runLocalScan({ type: "deep-scan-active-videos" });
+  assert.deepEqual(observed, [["verify-studio-video", 2], ["verify-studio-video", 2]]);
+  assert.deepEqual(v.created.map(t => t.url), [editUrl, editUrl.replace(verifyJob.videoId, "ZYXWVUTSRQP")]);
+  assert.ok(v.created.every(t => !t.active));
+  assert.deepEqual(v.closed, [100,101]);
+  assert.equal(result.opened, 2);
+  assert.equal(result.results.some(t => t.diagnostics?.readMethod === "rows"), false);
+  assert.equal(v.calls().length, 0);
+  assert.equal(v.w.local.verifiedBellTimes, undefined);
+});
+
+test("unread or failed checks and heartbeats preserve the last successful bell timestamp", async () => {
+  let good = true;
+  const w = worker({ tabs: [tab], capture: () => good ? captured : { ...unread, diagnostics: { ...unread.diagnostics, channelId: other } } });
+  await w.requestStudioScrapeGuarded({ passive: true });
+  const verifiedAt = w.local.verifiedBellTimes[id];
+  assert.equal(verifiedAt, captured.diagnostics.checkedAt);
+  good = false;
+  await w.requestStudioScrapeGuarded({ passive: true });
+  await w.sendHeartbeat();
+  assert.equal(w.local.lastStudioScanResult.status, "partial");
+  assert.equal(w.local.verifiedBellTimes[id], verifiedAt);
+});
+
+test("targeted reader waits for exact editor evidence and does not use a menu or title", async () => {
+  const c = content();
+  c.location.href = editUrl;
+  c.detectChannelId = () => id;
+  c.document.title = pageEvent.rawText;
+  c.openNotificationMenu = () => assert.fail("Never open a bell for a video");
+  assert.equal((await c.readVideoStatus({ ...verifyJob, waitMs: 0 })).ok, false);
+  let ready = false;
+  c.delay = async () => { ready = true; };
+  c.queryAllDeep = selector => ready && selector.includes("ytcp-video-test-status") ?
+    [element("Thumbnail " + pageEvent.rawText)] : [];
+  const result = await c.readVideoStatus(verifyJob);
+  assert.equal(result.event.verifiedStatusElement, true);
+  assert.equal(result.event.runEndText, "March 20, 2026");
+  assert.equal(result.event.timePrecision, "day");
+  assert.equal(result.event.explicitTestType, "thumbnail");
+  assert.equal(result.event.pageIdentity.channelId, id);
+  c.queryAllDeep = selector => selector.includes("ytcp-video-test-status") ?
+    [element("Thumbnail A/B test won with no dates.")] : [];
+  assert.equal((await c.readVideoStatus({ ...verifyJob, waitMs: 0 })).ok, false);
+  c.detectChannelId = () => other;
+  assert.equal((await c.readVideoStatus(verifyJob)).ok, false);
+});
 const unread = { ok: true, events: [], diagnostics: { url, channelId: id, readMethod: "unread" } };
 
 const secondary = { ...tab, id: 2, url: url.replace(id, other) };
@@ -449,7 +670,7 @@ test("scheduled failures must repeat on one channel; only full passive recovery 
   const otherUrl = url.replace(id, other);
   const config = { channels: ["Apps", "Sign"], watcherTabs: [...watcherTabs, { label: "Sign", url: otherUrl }] };
   const sign = { ...tab, id: 2, url: otherUrl };
-  const tabs = [tab];
+  const tabs = [tab, { ...sign, discarded: true }];
   const local = {};
   const setup = () => worker({ tabs, config, local, jobs: noJob, capture: tabId => tabId === 1 ? captured :
     { ...captured, events: [], diagnostics: { channelId: other, url: otherUrl, readMethod: "empty" } } });
@@ -457,7 +678,7 @@ test("scheduled failures must repeat on one channel; only full passive recovery 
   const badge = observeBadge(w);
   await w.chrome.runtime.alarm(heartbeat);
   assert.equal(badge.text, "");
-  tabs.splice(0, 1, sign);
+  tabs.splice(0, 2, { ...tab, discarded: true }, sign);
   await w.chrome.runtime.alarm(heartbeat);
   assert.equal(badge.text, "");
   await w.runLocalScan({ type: "scan-studio-tab", channelScope: ["Apps"], openTabsOnly: true });
@@ -467,12 +688,12 @@ test("scheduled failures must repeat on one channel; only full passive recovery 
   await restarted.chrome.runtime.alarm(heartbeat);
   assert.equal(next.text, "!");
   assert.match(next.title, /Studio/);
-  tabs.splice(0, 1, tab);
+  tabs.splice(0, 2, tab, { ...sign, discarded: true });
   await restarted.runLocalScan({ type: "scan-studio-tab", channelScope: ["Apps"], openTabsOnly: true });
   assert.equal(next.text, "!");
   await restarted.chrome.runtime.alarm(heartbeat);
   assert.equal(next.text, "!");
-  tabs.push(sign);
+  tabs.splice(1, 1, sign);
   await restarted.chrome.runtime.alarm(heartbeat);
   assert.equal(next.text, "");
   assert.doesNotMatch(next.title, /attention/);
@@ -790,12 +1011,12 @@ test("unread background bells use bounded, exact-channel retries with no activat
   };
   const result=await w.runLocalScan({type:"scan-studio-tab"});
   assert.deepEqual(created.map(item=>item.id),[10,11,12,13]);
-  assert.equal(peak,2);
+  assert.equal(peak,1);
   assert.deepEqual(closed,[10]);
   assert.equal(listeners.size,0);
   assert.equal(w.local.studioProgress,undefined);
   const redirected = result.receipts.filter(r=>!r.committed);
-  assert.equal(redirected.length,1);
+  assert.equal(redirected.length,3);
   assert.ok(redirected[0].observedChannelId !== "UC9999999999999999999999");
   assert.equal(result.status,"partial");
 });
@@ -821,7 +1042,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.1.4");
+  assert.equal(manifest.version, "2.2.0");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

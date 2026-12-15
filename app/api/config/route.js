@@ -1,6 +1,5 @@
 import { getAppConfig, publicConfig, saveAppConfig } from "@/lib/config.js";
-import { errorJson, json } from "@/lib/http.js";
-import { requireAdmin } from "@/lib/auth.js";
+import { requireSensitiveAdmin, auditAdmin, adminError, adminJson } from "@/lib/sensitive-admin.js";
 import { applySourceTabModes, getConnectorStatus, listKnownYouTubeChannels } from "@/lib/repository.js";
 import { databaseConfigured } from "@/lib/db.js";
 import { hasActiveConnectorDeviceTokens } from "@/lib/connector-tokens.js";
@@ -11,25 +10,26 @@ export const runtime = "nodejs";
 
 export async function GET() {
   try {
-    await requireAdmin();
+    await requireSensitiveAdmin();
     const [config, connectorStatus, deviceTokensConfigured, knownChannels] = await Promise.all([
       getAppConfig(),
       databaseConfigured() ? getConnectorStatus() : [],
       databaseConfigured() ? hasActiveConnectorDeviceTokens() : false,
       databaseConfigured() ? listKnownYouTubeChannels() : []
     ]);
-    return json({ ok: true, config: responseConfig(config, connectorStatus, deviceTokensConfigured, knownChannels) });
+    return adminJson({ ok: true, config: responseConfig(config, connectorStatus, deviceTokensConfigured, knownChannels) });
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }
 
 export async function POST(request) {
   try {
-    await requireAdmin();
+    const session = await requireSensitiveAdmin(request);
     const body = await request.json();
     const previousConfig = await getAppConfig();
-    const saved = await saveAppConfig(body);
+    await saveAppConfig(body);
+    auditAdmin(session, "settings.saved");
     const [config, connectorStatus, deviceTokensConfigured, knownChannels] = await Promise.all([
       getAppConfig(),
       databaseConfigured() ? getConnectorStatus() : [],
@@ -39,9 +39,9 @@ export async function POST(request) {
     if (databaseConfigured()) {
       await applySourceTabModes(changedSourceTabPolicies(previousConfig.sourceTabPolicies, config.sourceTabPolicies));
     }
-    return json({ ok: true, saved, config: responseConfig(config, connectorStatus, deviceTokensConfigured, knownChannels) });
+    return adminJson({ ok: true, config: responseConfig(config, connectorStatus, deviceTokensConfigured, knownChannels) });
   } catch (error) {
-    return errorJson(error);
+    return adminError(error);
   }
 }
 

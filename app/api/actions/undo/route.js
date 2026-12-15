@@ -14,6 +14,10 @@ export async function POST(request) {
     if (Boolean(actionId) === Boolean(resolutionId)) throw badRequest("Specify one actionId or resolutionId.");
     const undoToken = typeof body.undoToken === "string" ? body.undoToken : "";
     if (!undoToken) throw badRequest("Missing undo token.");
+    if (resolutionId.startsWith("case:")) {
+      const { undoCase } = await import("@/lib/case-actions.js");
+      return json({ok:true,...await undoCase({resolutionId,undoToken,actorName:session.actorName})});
+    }
     const result = resolutionId
       ? await undoReviewResolution({ resolutionId, actorName: session.actorName, undoToken })
       : await undoTestAction({ actionId, actorName: session.actorName, undoToken });

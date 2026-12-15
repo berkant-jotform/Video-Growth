@@ -66,7 +66,8 @@ function drawChannels(rows, progress) {
   $("watcherButtons").replaceChildren(...rows.map(row => {
     const line = node("div", "", "channel");
     const info = node("div", "");
-    const last = row.receipt ? " · " + time(row.receipt.checkedAt) : "";
+    const last = row.status === "Verified" ? " · " + time(row.receipt.checkedAt) :
+      row.receipt ? " · Last verified: " + time(row.lastVerified) : "";
     let detail = row.open ? "Tab open" : row.unknown ? "Tab unknown" : row.valid ? "Tab closed" : "Not configured";
     if (row.open && row.status === "Verified" && row.receipt.candidates === 0) detail = "No A/B finishes found";
     if (row.open && row.status === "Partial" && row.receipt) {
@@ -77,7 +78,7 @@ function drawChannels(rows, progress) {
     const checking = progress?.channels?.includes(watcherId(row.target));
     const subtitle = row.optional && row.valid ? "Tab closed" : (row.primary ? "Primary · " : "") + detail + last;
     info.append(node("strong", row.label), node("small", checking ? "Reading notifications" : subtitle));
-    const badge = checking ? node("span", "Checking", "badge") :
+    const badge = checking ? node("span", progress.retryingId === watcherId(row.target) ? "Retrying" : "Checking", "badge") :
       node("span", row.status, "badge " + (row.status === "Verified" ? "ok" : row.optional || row.status === "Unchecked" ? "" : "warn"));
     line.append(info, badge);
     if (row.valid && !row.open && !row.unknown) {
@@ -143,7 +144,7 @@ async function render() {
       send({ type: "get-control-status" }),
       send({ type: "get-connector-config" }).catch(error => ({ ok: false, error: error.message })),
       chrome.storage.local.get(["lastHeartbeatAt", "lastHeartbeatOk", "lastEventPostAt", "lastEventPostOk",
-        "lastStudioScanResult", "lastStudioScanAt", "lastAppBridgeRepairResult"])
+        "lastStudioScanResult", "lastStudioScanAt", "lastAppBridgeRepairResult", "verifiedBellTimes"])
     ]);
     if (current !== revision) return;
     if (!control?.ok) throw new Error(control?.error || "Watcher status unavailable.");
@@ -161,6 +162,7 @@ async function render() {
     const openIds = list(control.openIds);
     const { scopeError, missingPrimary } = monitoringScope(control.primaryId, targets, openIds, control.unresolvedEditors);
     const rows = channelRows(targets, openIds, scan, control.primaryId, Boolean(control.unresolvedEditors));
+    for (const row of rows) row.lastVerified = local.verifiedBellTimes?.[watcherId(row.target)];
     const tracked = rows.filter(row => !row.optional);
     displayedRows = rows;
     const count = tracked.filter(row => row.status === "Verified").length;

@@ -7,6 +7,7 @@ import vm from "node:vm";
 const source = async (file) => readFile(new URL("../" + file, import.meta.url), "utf8");
 const sessionSource = await source("lib/session-token.mjs");
 const authSource = await source("lib/auth.js");
+const sensitiveSource = await source("lib/sensitive-admin.js");
 const loginSource = await source("app/api/access/login/route.js");
 const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const adminKey = "A".repeat(43);
@@ -40,7 +41,9 @@ function fixture(env) {
     Object.assign(context, exports);
   }
   loadModule(sessionSource, "createSessionToken, parseSessionToken, loginMode, verifyPassword, TEAM_SESSION_SECONDS");
+  context.json = context.NextResponse.json;
   loadModule(authSource, "requireSession, requireAdmin, setSessionCookie");
+  loadModule(sensitiveSource, "requireSensitiveAdmin, adminError, adminJson");
   loadModule(loginSource, "POST");
   return {
     context, evaluate,

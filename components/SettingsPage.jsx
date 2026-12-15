@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Archive, Bell, CheckCircle2, CircleDot, Clipboard, Database, ExternalLink, EyeOff, Save, Settings2, ShieldCheck, TableProperties, Undo2, Youtube } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
+import { AccessForm, useSensitiveAdmin } from "./AdminUnlock.jsx";
 import {
   EXCLUDED_SHEET_TABS_KEY,
   SOURCE_TAB_POLICIES_KEY,
@@ -80,26 +81,27 @@ const READINESS_ITEMS = [
 
 const ENV_TEMPLATE = `SESSION_SECRET=
 DATABASE_URL=
+APP_ADMIN_KEY_HASH=
 
 # Optional shared password gate:
 APP_SHARED_PASSWORD_HASH=`;
 
 export default function SettingsPage({ session }) {
-  if (session?.accessMode === "team" && session.role !== "admin") {
+  const access = useSensitiveAdmin();
+  if (!access.unlocked) {
     return (
       <AppShell session={session} active="settings">
         <main className="workspace settings-workspace">
-          <h2>Administrator access required</h2>
-          <p className="muted">Signed in as {session.actorName}, verified reviewer.</p>
+          <AccessForm access={access} />
           <a href="/">Return to Detector</a>
         </main>
       </AppShell>
     );
   }
-  return <WorkspaceSettings session={session} />;
+  return <WorkspaceSettings session={session} access={access} />;
 }
 
-function WorkspaceSettings({ session }) {
+function WorkspaceSettings({ session, access }) {
   const [config, setConfig] = useState(null);
   const [form, setForm] = useState({});
   const [savedForm, setSavedForm] = useState({});
@@ -153,7 +155,7 @@ function WorkspaceSettings({ session }) {
       const response = await fetch("/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form)
+        body: JSON.stringify(Object.fromEntries(Object.entries(form).filter(([key, value]) => value !== savedForm[key])))
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not save settings.");
@@ -191,12 +193,10 @@ function WorkspaceSettings({ session }) {
           <div className="settings-command-copy">
             <p className="eyebrow">Manage</p>
             <h2>Workspace settings</h2>
-            {session?.verified ? (
+            {access.teamAdmin ? (
               <p className="muted" role="status">Verified administrator: {session.actorName}</p>
             ) : (
-              <p className="form-error" role="status">
-                {session?.accessMode === "shared" ? "Shared password." : "Initials-only access."} Reviewer names are unverified. All signed-in users can change settings and manage browser access.
-              </p>
+              <AccessForm access={access} />
             )}
           </div>
           <div className="settings-readiness-meter" aria-label={`${readyCount} of 3 essential connections ready`}>

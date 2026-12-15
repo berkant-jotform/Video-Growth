@@ -23,6 +23,7 @@ export async function GET(request) {
     })).digest("hex").slice(0, 16);
     return json({
       ok: true,
+      targetedVerification: process.env.DISABLE_TARGETED_CHECKS !== "1",
       channels: config.connectorChannels,
       watcherTabs,
       configRevision,
