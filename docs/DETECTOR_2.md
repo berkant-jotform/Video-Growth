@@ -1,6 +1,6 @@
 # Test Finish Detector 2.0
 
-Dashboard release 7.1.0 and Studio extension 2.1.0. These are separate version numbers.
+Dashboard release 7.1.1 and Studio extension 2.1.1. These are separate version numbers.
 Verify deployment through the app status version and the actual extension download, not the source version alone.
 
 ## Daily use
@@ -14,6 +14,8 @@ Verify deployment through the app status version and the actual extension downlo
 7. With browser permission, checks initiated from the dashboard can notify you on completion while the dashboard remains open in the background. Closing the page ends those alerts, not the worker. Scheduled scan and digest status is separate under Notifications.
 
 ## 21-day verification
+
+Studio's inbox can contain only news and creator updates. Visible rows under All are positive read evidence even when none of the rows is an A/B finish. A tab alone, a hidden inbox, a loading panel or a filtered category is not. Both new and already-read A/B notifications are eligible, and ordinary notification text is not sent as a test result.
 
 Open Activity > 21-day verification. The first readable all-type sample starts one shared window. Installation, login and heartbeat alone do not start it. Leave Chrome running, signed in, with passive checks enabled. The popup and dashboard can close. Missing accounts, sleeping computers and unreadable panels can leave gaps. The final two hours after the window are for retries.
 

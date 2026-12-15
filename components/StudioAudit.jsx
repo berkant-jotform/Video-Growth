@@ -62,7 +62,7 @@ export default function StudioAudit({audit}) {
   const [phase,Icon] = phases[state];
   if(state==="waiting") return <section className="studio-audit" role="status">
     <h3><Icon size={16}/>{phase}</h3>
-    <p>The 21 days begin when extension 2.1.0 first reads the Studio notification bell during a scan of all test types.</p>
+    <p>The 21 days begin when the extension first reads the Studio notification bell during a scan of all test types.</p>
   </section>;
 
   return <section className="studio-audit" aria-label="21-day verification">

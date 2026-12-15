@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.1.0";
+globalThis.__youtubeAbTestsConnectorVersion = "2.1.1";
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
   minTextLength: MIN_TEXT_LENGTH,
@@ -58,10 +58,12 @@ const DEFAULT_RUNTIME_CONFIG = {
 };
 const FINISH_TEXT_HINT = /\b(a\/b\s+test|test\s+finished|test\s+completed|performed\s+well\s+for\s+all|we\s+updated\s+your\s+video|similar\s+performance|not\s+enough\s+(?:views|impressions|data|traffic)|no\s+winner|inconclusive)\b/i;
 const NOTIFICATION_SELECTORS = [
+  "ytcp-inbox-item",
   "ytcp-notification", "ytcp-notification-item", "ytd-notification-renderer",
   "[data-notification-id]", "[notification-id]"
 ];
 const ROW_SELECTOR = NOTIFICATION_SELECTORS.join(",");
+const INBOX = "ytcp-inbox-content";
 const STATUS_SELECTOR = [
   "ytcp-video-experiment-status", "ytcp-video-test-status", "ytcp-test-and-compare-status",
   "ytcp-video-experiments #test-status", "ytcp-video-experiments [role='status']",
@@ -85,6 +87,7 @@ const NOTIFICATION_BUTTON_SELECTORS = [
   "[aria-label*='Bildirim' i]"
 ];
 const NOTIFICATION_SURFACE_SELECTORS = [
+  INBOX,
   "ytd-multi-page-menu-renderer",
   "ytd-notification-renderer",
   "tp-yt-iron-dropdown",
@@ -124,22 +127,40 @@ function observedType(text, element) {
   return type && (!prefix || type === prefix) ? { testType: type, explicitTestType: type } : {};
 }
 
+// Remote profiles can add Studio row tags, not arbitrary page copy, alerts
+// or whole notification containers. A new tag must live inside the inbox.
+function rowSelector(config) {
+  return [ROW_SELECTOR, ...(config.notificationSelectors || []).filter(s =>
+    /^ytcp-(?:inbox|notification)[\w-]*-(?:item|row)$/.test(s)).map(s => INBOX + " " + s)].join(",");
+}
+
+function inboxBlocked(panel) {
+  const category = panel.closest("ytcp-inbox")?.querySelector('[aria-checked=true]') ||
+    panel.querySelector('[aria-checked=true]');
+  return Boolean(panel.closest("[aria-hidden=true],[aria-busy=true]") ||
+    panel.querySelector("[aria-busy=true],[role=progressbar]") ||
+    (category && category.id !== "chip-0" && !/^(all|tümü)$/i.test(category.innerText?.trim() || "")));
+}
+
 function notificationRows(config) {
-  const selector = [...NOTIFICATION_SELECTORS, ...config.notificationSelectors];
-  return queryAllDeep(selectorList(selector, NOTIFICATION_SELECTORS).join(","))
-    .filter(element => element.matches(ROW_SELECTOR) && isVisible(element) &&
+  const selector = rowSelector(config);
+  return queryAllDeep(selector)
+    .filter(element => isVisible(element) && !element.closest("[aria-hidden=true],[aria-busy=true]") &&
+      (!element.matches("ytcp-inbox-item") || element.closest(INBOX)) &&
       element.getAttribute("aria-busy") !== "true" && element.getAttribute("role") !== "progressbar" &&
-      !element.querySelector?.(ROW_SELECTOR) &&
+      !element.querySelector?.(selector) &&
       collapseText(element.innerText || element.textContent || element.getAttribute("aria-label")));
 }
 
 function accessibleLabels(config) {
   if (!config.accessibleLabelsEnabled) return [];
+  const selector = rowSelector(config);
   return queryAllDeep("[aria-label]").filter(element => {
     const label = (element.getAttribute("aria-label") || "").trim();
     if (!/^(?:new notification[.:]?\s*)?(?:title |thumbnail )?a\/b test (?:won|performed well for all|inconclusive)\b/i.test(label)) return false;
     if (element.closest("input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox")) return false;
-    return Boolean(element.closest(ROW_SELECTOR) || /^new notification[.:]/i.test(label) ||
+    if (element.closest("ytcp-inbox-item") && (!element.closest(INBOX) || !isVisible(element))) return false;
+    return Boolean(element.closest(selector) || /^new notification[.:]/i.test(label) ||
       element.closest("ytcp-notifications-dialog,ytcp-notification-menu"));
   });
 }
@@ -147,13 +168,14 @@ function accessibleLabels(config) {
 function collectNotificationEvents(config) {
   const channel = detectChannelName();
   const channelId = detectChannelId();
+  const selector = rowSelector(config);
   const rows = notificationRows(config);
   const labels = accessibleLabels(config);
   const events = [];
   let incomplete = false;
   for (const [index, element] of [...rows, ...labels].entries()) {
     const aria = index >= rows.length;
-    const row = element.closest(ROW_SELECTOR) || element;
+    const row = element.closest(selector) || element;
     const rowChannel = row.getAttribute("data-channel-id") || row.getAttribute("channel-id");
     if (rowChannel && rowChannel !== channelId) {
       incomplete = true;
@@ -191,8 +213,8 @@ function collectNotificationEvents(config) {
 }
 
 function verifiedEmpty() {
-  return queryAllDeep("ytcp-notifications-dialog,ytcp-notification-menu,ytd-multi-page-menu-renderer").some(panel =>
-    isVisible(panel) && !panel.querySelector?.("[aria-busy=true],[role=progressbar]") &&
+  return queryAllDeep("ytcp-notifications-dialog,ytcp-notification-menu,ytd-multi-page-menu-renderer,ytcp-inbox-content").some(panel =>
+    isVisible(panel) && !inboxBlocked(panel) &&
     (/^(?:notifications\s*)?(?:no notifications(?: yet)?|you have no notifications|bildirim yok)[.!]?$/i.test(collapseText(panel.innerText)) ||
       queryAllDeep("ytcp-notifications-empty-state,[data-notifications-empty=true]", panel).some(isVisible)));
 }
@@ -247,7 +269,7 @@ function sampleBellText(witness, value) {
 }
 
 function sampleBellSurfaces(witness, config) {
-  const selectors = ["ytcp-notifications-dialog", "ytcp-notification-menu", ...NOTIFICATION_SELECTORS,
+  const selectors = [INBOX, "ytcp-notifications-dialog", "ytcp-notification-menu", ...NOTIFICATION_SELECTORS,
     "ytd-multi-page-menu-renderer", "tp-yt-iron-dropdown", ...selectorList(config.notificationSurfaceSelectors, [])];
   const busy = "[aria-busy=true],[role=progressbar]";
   const excluded = "input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox,[aria-hidden=true]," + busy;
@@ -297,6 +319,7 @@ async function scrapeStudioNotifications(config, collectWitness = true) {
   let labels = 0;
   let incomplete = false;
   function collect() {
+    if (queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel))) return;
     try {
       if (collectWitness) sampleBellSurfaces(witness, config);
     } catch {
@@ -320,16 +343,25 @@ async function scrapeStudioNotifications(config, collectWitness = true) {
       await delay(400);
       collect();
     }
-    for (let round = 0; round < config.scrollRounds; round++) {
-      if (!await scrollNotificationSurfaces(round, config)) break;
-      await delay(config.scrollDelayMs);
-      collect();
+    const positions = new Map();
+    try {
+      for (let round = 0; round < config.scrollRounds; round++) {
+        if (!await scrollNotificationSurfaces(round, config, positions)) break;
+        await delay(config.scrollDelayMs);
+        collect();
+      }
+    } finally {
+      for (const [panel,{initial,last}] of positions) {
+        if (panel.isConnected && panel.scrollTop === last) panel.scrollTop = initial;
+      }
     }
   }
   if (url !== location.href || channelId !== detectChannelId() || events.some(event => event.channelId !== channelId)) {
     throw new Error("Channel changed during capture.");
   }
-  const readMethod = rows ? "rows" : events.length ? "accessibility" : verifiedEmpty() ? "empty" : "unread";
+  const blocked = queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel));
+  const readMethod = blocked ? "unread" : rows ? "rows" : events.length ? "accessibility" : verifiedEmpty() ? "empty" : "unread";
+  if (blocked) witness.truncated = true;
   const combined = compactEvents([...events, ...collectStudioPageStatusEvents(detectChannelName())]);
   return {
     events: combined,
@@ -399,12 +431,18 @@ function compactEvents(events) {
   for (const label of unique) {
     if (label.source !== "studio_accessibility_label" || label.notificationId.startsWith("native:")) continue;
     const rows = unique.filter(row => row.source === "notification_row" &&
-      row.rawText === label.rawText && row.channelId === label.channelId &&
+      row.rawText.replace(/\.$/, "") === label.rawText.replace(/\.$/, "") && row.channelId === label.channelId &&
       (!label.videoId || row.videoId === label.videoId) &&
       (!label.testType || label.testType === row.testType) &&
       (!label.notificationAge?.label || !row.notificationAge?.label || row.notificationAge.label === label.notificationAge.label));
     if (rows.length !== 1) continue;
     const [row] = rows;
+    // Prefer the stable accessible copy for existing installations that
+    // previously only recognized "New notification." labels.
+    if (!row.notificationId.startsWith("native:") && row.rawText !== label.rawText) {
+      row.rawText = label.rawText;
+      row.notificationId = label.notificationId;
+    }
     if (!row.notificationAge?.label && label.notificationAge?.label) {
       row.notificationAge = label.notificationAge;
       row.observedAt = label.observedAt;
@@ -641,13 +679,26 @@ function stableTextId(value) {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-async function scrollNotificationSurfaces(round = 0, runtimeConfig = DEFAULT_RUNTIME_CONFIG) {
+async function scrollNotificationSurfaces(round = 0, runtimeConfig = DEFAULT_RUNTIME_CONFIG, positions = new Map()) {
   const surfaces = queryAllDeep(
     selectorList(runtimeConfig.notificationSurfaceSelectors, NOTIFICATION_SURFACE_SELECTORS).join(",")
   ).filter(isVisible);
   const containers = new Set();
   for (const surface of surfaces) {
-    for (const candidate of [surface, surface.parentElement, surface.parentElement?.parentElement]) {
+    // Studio puts the scroll viewport *inside* the inbox, above each group
+    // of items. Never scroll the dashboard behind the notification dialog.
+    const candidates = [];
+    if (surface.matches?.(INBOX)) {
+      if (inboxBlocked(surface)) continue;
+      const first = surface.querySelector(rowSelector(runtimeConfig));
+      for (let ancestor = first?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        candidates.push(ancestor);
+        if (ancestor === surface) break;
+      }
+    } else {
+      candidates.push(surface, surface.parentElement, surface.parentElement?.parentElement);
+    }
+    for (const candidate of candidates) {
       if (!candidate) continue;
       if (candidate.scrollHeight > candidate.clientHeight + 20) containers.add(candidate);
     }
@@ -659,7 +710,11 @@ async function scrollNotificationSurfaces(round = 0, runtimeConfig = DEFAULT_RUN
     const last = Math.max(0, container.scrollHeight - container.clientHeight);
     const rounds = runtimeConfig.scrollRounds;
     const target = rounds > 1 ? Math.round(last * round / (rounds - 1)) : last;
+    const previous = positions.get(container);
+    if (previous && previous.last !== container.scrollTop) continue;
+    const initial = previous?.initial ?? container.scrollTop;
     container.scrollTop = target;
+    positions.set(container,{initial,last:container.scrollTop});
     container.dispatchEvent(new Event("scroll", { bubbles: true }));
     count++;
   }

@@ -594,7 +594,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.1.0");
+  assert.equal(manifest.version, "2.1.1");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

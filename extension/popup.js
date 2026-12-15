@@ -54,7 +54,14 @@ function drawChannels(rows) {
     const line = node("div", "", "channel");
     const info = node("div", "");
     const last = row.receipt ? " · " + time(row.receipt.checkedAt) : "";
-    info.append(node("strong", row.label), node("small", (row.open ? "Tab open" : row.valid ? "Tab closed" : "Not configured") + last));
+    let detail = row.open ? "Tab open" : row.valid ? "Tab closed" : "Not configured";
+    if (row.open && row.status === "Verified" && row.receipt.candidates === 0) detail = "No A/B finishes found";
+    if (row.open && row.status === "Partial" && row.receipt) {
+      if (row.receipt.expectedChannelId !== row.receipt.observedChannelId) detail = "Check Studio account";
+      else if (row.receipt.deferred || row.receipt.queued) detail = "Delivery pending";
+      else if (row.receipt.readMethod === "unread") detail = "Bell not verified";
+    }
+    info.append(node("strong", row.label), node("small", detail + last));
     const badge = node("span", row.status, "badge " + (row.status === "Verified" ? "ok" : row.status === "Unchecked" ? "" : "warn"));
     line.append(info, badge);
     if (row.valid && !row.open) {

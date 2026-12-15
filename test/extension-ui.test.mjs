@@ -32,7 +32,7 @@ test("isolated popup and options workflows at Chrome sizes", { skip: !playwright
     const receipts = watcherTabs.map((item, i) => ({
       scanId: "one", channel: item.label, checkedAt, readMethod: i ? "rows" : "empty",
       expectedChannelId: "UCabcdefghijk" + i, observedChannelId: "UCabcdefghijk" + i,
-      committed: true, readVerified: true, status: "checked", accepted: i, duplicate: 0
+      committed: true, readVerified: true, status: "checked", candidates:i, accepted: i, duplicate: 0
     }));
     const mode = location.search.slice(1);
     if (mode === "partial") {
@@ -90,9 +90,12 @@ test("isolated popup and options workflows at Chrome sizes", { skip: !playwright
     await page.goto("https://watcher.invalid/popup.html?" + mode);
     await page.waitForSelector("#smartStart:enabled");
     assert.equal(await page.textContent("#ratio"), ratio);
+    if (mode==="full") assert.match(await page.locator(".channel small").first().innerText(),/No A\/B finishes found/);
     if (mode === "missing") assert.equal(await page.locator(".badge").last().textContent(), "Needs ID");
     t.diagnostic(mode + " " + JSON.stringify(await layout(true)));
     if (mode === "partial") {
+      assert.match(await page.locator(".channel small").nth(1).innerText(),/Check Studio account/);
+      assert.match(await page.locator(".channel small").nth(2).innerText(),/Delivery pending/);
       assert.deepEqual(await page.locator(".badge").allTextContents(), ["Verified", "Partial", "Partial", "Unchecked"]);
       await page.click("#smartStart");
       assert.ok(await page.evaluate(() => calls.includes("open-watcher-tabs")));
