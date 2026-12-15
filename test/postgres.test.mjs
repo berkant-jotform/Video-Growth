@@ -37,6 +37,48 @@ const event = {
 };
 test.after(() => db.close());
 
+test("report wins over a replayed views bell in both orders, including after review", async () => {
+  await repo.lastScanRun();
+  for (const first of [true,false]) {
+    const videoId = first ? "2oiTyXJ_Wyw" : "sample00001";
+    await sql`INSERT INTO logical_tests (test_id, video_id) VALUES (${videoId},${videoId})`;
+    await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+      row_number,test_type,status,channel,youtube_channel_id,video_title,start_date)
+      VALUES (${videoId},${videoId},${videoId},'title','report-test',${videoId},3,'title','running',
+        'AI Agents',${event.channelId},'How to Delay Instagram DM Replies','2026-06-03')`;
+    const base = {videoId,channel:"AI Agents",channelId:event.channelId,explicitTestType:"title"};
+    const bell = {...base, source:"notification_row",observedAt:"2026-06-18T12:00:00Z",notificationAge:"1 day ago",
+      rawText:"A/B test inconclusive How to Delay Instagram DM Replies: Not enough views to determine a winner"};
+    const report = {...base,source:"studio_page_status",verifiedStatusElement:true,structuredStatus:true,
+      url:"https://studio.youtube.com/video/" + videoId + "/edit",observedAt:"2026-12-15T00:00:00Z",
+      rawText:"Title test finished. Ran from June 3, 2026 at 4:16 PM to June 17, 2026 at 4:28 PM. Not enough impressions to declare a winner."};
+    const send = async item => {
+      const [res] = await repo.recordConnectorEvents({events:[item]});
+      assert.equal(res.testRunId,videoId);
+    };
+    await send(first ? report : bell);
+    const queue = async () => (await repo.listQueue()).find(r=>r.testRunId===videoId);
+    assert.equal((await queue())?.inconclusiveReason,first ? "insufficient_impressions" : "insufficient_views");
+    if (!first) await repo.completeTestRun({testRunId:videoId,actorName:"QA",action:"NO_CLEAR"});
+    await send(first ? bell : report);
+    await send({...bell,notificationId:"native:retry:"+videoId});
+    const [choice] = await sql`SELECT inconclusive_reason FROM logical_tests WHERE test_id=${videoId}`;
+    assert.equal(choice.inconclusive_reason,"insufficient_impressions");
+    if (first) {
+      assert.equal((await queue()).reportFinishDate,"2026-06-17");
+      await repo.completeTestRun({testRunId:videoId,actorName:"QA",action:"NO_CLEAR"});
+    }
+    assert.equal(await queue(),undefined);
+    const prior = (await repo.listHistory({})).find(r=>r.testRunId===videoId);
+    assert.equal(prior.action.action,"NO_CLEAR");
+    assert.equal(prior.inconclusiveReason,"insufficient_impressions");
+    await sql`DELETE FROM finish_events WHERE test_id=${videoId}`;
+    await sql`DELETE FROM test_actions WHERE test_id=${videoId}`;
+    await sql`DELETE FROM test_runs WHERE test_id=${videoId}`;
+    await sql`DELETE FROM logical_tests WHERE test_id=${videoId}`;
+  }
+});
+
 test("verified tabs project missing rows and corrected dates without retiring history on a partial scan", async () => {
   const { shadowedSheetRuns, unparsedSourceRows } = await import("../lib/scan-projection.js");
   const { parseSheetRecords } = await import("../lib/domain.mjs");

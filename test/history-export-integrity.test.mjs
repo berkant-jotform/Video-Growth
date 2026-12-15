@@ -28,6 +28,38 @@ const build = (source, request = {}) => buildHistoryExport({
   source, generatedAtUtc: asOf, request: { rows: "everything", ...request }
 });
 
+test("export separates reviewer choices, legacy reason repair, unavailable shares and channel rates", async () => {
+  const s = fixture();
+  Object.assign(s.tests[0], {result:"inconclusive"});
+  Object.assign(s.sourceRecords[0], {watchTimeShare:{A:null,B:"—"},channelId:"channel"});
+  Object.assign(s.finishSignals[0], {result:"inconclusive",inconclusiveReason:"insufficient_views",
+    rawText:"A/B test inconclusive Example: Not enough views to declare a winner"});
+  s.finishSignals.push({...s.finishSignals[0],eventId:"report",source:"studio_page_status",channelId:"channel",
+    verifiedStatusElement:true,rawText:"Title test finished. Ran from December 1, 2026 to December 8, 2026. Not enough impressions to declare a winner."});
+  s.actions.push({actionId:"decision",testId:"t",action:"NO_CLEAR",createdAt:asOf,
+    note:"Review reason: Not enough data\nprivate note"});
+  const data = build(s);
+  const row = data.datasets.tests[0];
+  assert.equal(row.inconclusive_reason,"insufficient_impressions");
+  assert.equal(data.datasets.actions[0].review_outcome,"INSUFFICIENT_DATA");
+  assert.equal(data.datasets.actions[0].reviewer_note,"");
+  assert.ok(data.datasets.variants.every(v=>v.watch_time_share === null));
+  assert.deepEqual(data.coverage.sampleSizeByChannel,[{channel:"Jotform",completed:1,insufficient:1,rate:1,
+    views:0,impressions:1,data:0,traffic:0}]);
+  const {buildHistoryWorkbook} = await import("../lib/history-export-workbook.js");
+  const {default:ExcelJS} = await import("exceljs");
+  const book = new ExcelJS.Workbook();
+  await book.xlsx.load(await buildHistoryWorkbook(data));
+  const sheet = book.getWorksheet("Essential Results");
+  const cell = name => sheet.getCell(2,sheet.getRow(1).values.indexOf(name)).value;
+  assert.equal(cell("Review Decision"),"Not enough data");
+  assert.equal(cell("Result Detail"),"Insufficient Impressions");
+  assert.ok(!cell("A Share") && cell("A Share") !== 0);
+  assert.ok(!cell("B Share") && cell("B Share") !== 0);
+  s.sourceRecords[0].startDate = "2026-12-02";
+  assert.equal(build(s).datasets.tests[0].inconclusive_reason,"insufficient_views");
+});
+
 test("read-only snapshot: no schema initializer, direct stored times, no primary join or implicit notes", async () => {
   const sql = (parts, ...values) => ({ sql: parts.join("?"), values });
   sql.transaction = (queries, opts) => {

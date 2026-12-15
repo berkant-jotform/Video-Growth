@@ -6,7 +6,8 @@ import { reviewActionLabel } from "@/lib/review-outcomes.mjs";
 const reasons = [
   ["INSUFFICIENT_VIEWS", "Views", Eye],
   ["INSUFFICIENT_IMPRESSIONS", "Impressions", MonitorPlay],
-  ["INSUFFICIENT_DATA", "Data", BarChart3]
+  ["INSUFFICIENT_DATA", "Data", BarChart3],
+  ["INSUFFICIENT_TRAFFIC", "Traffic", BarChart3]
 ];
 const results = [
   ["PERFORMED_SIMILARLY", "Performed similarly", Equal],

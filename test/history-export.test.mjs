@@ -3,9 +3,22 @@ import test from "node:test";
 import {
   buildHistoryExport,
   coverageBand,
+  computeCoverage,
   HISTORY_EXPORT_WIDER_THRESHOLD_DAYS,
   normalizeHistoryExportRequest
 } from "../lib/history-export.mjs";
+
+test("channel sample-size rates count explicit causes, not missing shares or guessed conclusions", () => {
+  const sample = {result:"inconclusive", result_evidence:"studio_explicit", lifecycle_status:"finished",
+    inconclusive_reason:"insufficient_impressions", inconclusive_reason_evidence:"studio_explicit", channel:"Apps"};
+  const {sampleSizeByChannel} = computeCoverage({tests:[sample,
+    {...sample, result:"performed_same"}, {...sample, result:"winner"}, {...sample, inconclusive_reason:""},
+    {...sample, result_evidence:"inferred_legacy"}, {...sample, analysis_eligible:false},
+    {...sample, lifecycle_status:"unknown"}, {...sample, source_kind:"app_registry", channel:"Sign", inconclusive_reason:"insufficient_views"}
+  ]});
+  assert.deepEqual(sampleSizeByChannel.map(r=>[r.channel,r.completed,r.impressions,r.views,r.rate]),
+    [["Apps",4,1,0,0.25],["Sign",1,0,1,1]]);
+});
 
 test("history exports default to all completed tests", () => {
   assert.equal(normalizeHistoryExportRequest({}).rows, "all_completed");

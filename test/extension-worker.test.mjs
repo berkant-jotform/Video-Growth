@@ -913,6 +913,42 @@ test("edit-page copy cannot finish a test; structured thumbnail status on a veri
   assert.equal(c.observedType("A/B test won Choosing a thumbnail", null).testType, undefined);
 });
 
+test("visible test reports retain the specific cause without sending titles, thumbnails or the entire page", async () => {
+  const c = content();
+  const video = "2oiTyXJ_Wyw";
+  c.location.href = "https://studio.youtube.com/video/" + video + "/edit";
+  c.detectChannelId = () => id;
+  const text = "Title only A/B Test report Not enough impressions to declare a winner " +
+    "How to Delay Instagram DM Replies with Jotform AI Agents Now visible to all viewers — Watch time share " +
+    "How to Use Delayed Responses for Instagram DMs — Watch time share " +
+    "Test finished. Ran from June 3, 2026 at 4:16 PM to June 17, 2026 at 4:28 PM.";
+  const dialog = element(text);
+  dialog.querySelectorAll = () => [element("", {src:"https://i9.ytimg.com/vi_webp/" + video + "/mqdefault.webp"})];
+  c.queryAllDeep = selector => selector.startsWith('[role="dialog"]') ? [dialog] : [];
+  const [page] = c.collectStudioPageStatusEvents("AI Agents", true);
+  assert.equal(page.testType, "title");
+  assert.equal(page.detectedOutcome, "inconclusive");
+  assert.doesNotMatch(page.rawText, /Delay|visible|share|views/i);
+  const { parseStudioNotification, verifiedStatusRange, matchFinishEventToRun, expandConnectorEventInputs } =
+    await import("../lib/finish-events.mjs");
+  const event = parseStudioNotification({...expandConnectorEventInputs([page])[0], observedAt:"2026-12-15T00:00:00Z"});
+  assert.equal(event.inconclusiveReason, "insufficient_impressions");
+  assert.equal(verifiedStatusRange(event)?.finishDate, "2026-06-17");
+  const run = { testRunId:"old", testType:"title", videoId:video, channelId:id, startDate:"2026-06-03" };
+  for (const alternate of [{startDate:"2026-10-10"},{testType:"thumbnail"},{channelId:""},{videoId:"other000001"},
+      {finishDate:"2026-06-18"},{startDate:""}]) {
+    assert.equal(matchFinishEventToRun(event,[{...run,...alternate}]).run,null);
+  }
+  assert.equal(matchFinishEventToRun(event,[run,{...run,testRunId:"new",startDate:"2026-09-01"}]).run,run);
+  for (const copy of [text + text, text.replace("Title only", "Title and thumbnail"), text.replace("Test finished.", "Running")]) {
+    dialog.innerText = copy;
+    assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,0);
+  }
+  dialog.innerText = text;
+  dialog.querySelectorAll = () => [element("", {"video-id":"other000001"})];
+  assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,0);
+});
+
 test("explicit empty, unread and accessible sheetless finish are distinct without a menu click", async () => {
   const c = content();
   const config = c.normalizeRuntimeConfig({});
@@ -1042,7 +1078,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.2.0");
+  assert.equal(manifest.version, "2.2.1");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

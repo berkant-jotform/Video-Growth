@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { normalizeReviewDecision, reviewActionLabel, reviewOutcomeValue, sameReviewDecision } from "../lib/review-outcomes.mjs";
 
 const cases = [
-  ["INSUFFICIENT_VIEWS", "Not enough viewers / views"],
+  ["INSUFFICIENT_VIEWS", "Not enough views"],
+  ["INSUFFICIENT_TRAFFIC", "Not enough traffic"],
   ["INSUFFICIENT_IMPRESSIONS", "Not enough impressions"],
   ["INSUFFICIENT_DATA", "Not enough data"],
   ["PERFORMED_SIMILARLY", "Performed similarly"],
@@ -22,7 +23,8 @@ test("specific review reasons retain report compatibility and round-trip into hi
 });
 
 test("legacy decisions remain distinct from new reasons without rewriting old records", () => {
-  assert.equal(reviewActionLabel("NO_CLEAR", "Old note"), "Not enough views / No clear winner");
+  assert.equal(reviewActionLabel("NO_CLEAR", "Old note"), "No clear winner (unspecified)");
+  assert.equal(reviewActionLabel("NO_CLEAR", "Review reason: Not enough viewers / views"), "Not enough views");
   for (const action of ["A", "B", "C", "NO_CLEAR", "KEPT_CURRENT", "RETEST_LATER", "SKIP"]) {
     assert.deepEqual(normalizeReviewDecision(action, "Old note"), { action, note: "Old note" });
   }

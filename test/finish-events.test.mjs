@@ -38,7 +38,7 @@ test("parses Studio notification video IDs and explicit inconclusive outcome", (
   assert.equal(event.videoId, "abc123XYZ_9");
   assert.equal(event.detectedOutcome, "inconclusive");
   assert.equal(event.result, "inconclusive");
-  assert.equal(event.inconclusiveReason, "insufficient_views");
+  assert.equal(event.inconclusiveReason, "insufficient_impressions");
   assert.equal(event.channel, "Jotform");
 });
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Download, ExternalLink, History, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { CASE_ACTIONS } from "@/lib/case-review.mjs";
+import { resultDisplayLabel } from "@/lib/result-semantics.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel, reviewOutcomeValue } from "@/lib/review-outcomes.mjs";
 import OutcomePicker from "@/components/OutcomePicker.jsx";
 import HistoryExportDrawer from "@/components/HistoryExportDrawer.jsx";
@@ -304,6 +305,9 @@ export default function HistoryPage({ session }) {
                   <span className={`type-pill ${item.testType || "unknown"}`}>{titleCase(item.testType || "unknown")}</span>
                   <span>{displayHistoryChannel(item.channel)}</span>
                   {item.evidenceDisputed ? <strong>Conflicting results</strong> : null}
+                  {!item.evidenceDisputed && ["inconclusive", "performed_same"].includes(item.result) &&
+                    ["studio_explicit","sheet_explicit"].includes(item.resultEvidence) &&
+                    <span>{item.resultEvidence === "studio_explicit" ? "Studio" : "Sheet"}: {resultDisplayLabel(item.result, item)}</span>}
                   {item.caseId ? <span>Studio case</span> : item.unregistered ? <span>Studio notification: no unique match</span> : null}
                 </div>
                 <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId || "Untitled test"}</h3>

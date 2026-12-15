@@ -3382,6 +3382,7 @@ function signalDateLabel(run) {
 }
 
 function cardSignalDateLabel(run) {
+  if (run.reportFinishDate) return "Finished " + exactDaysAgo(run.reportFinishDate + "T00:00:00");
   if (run.firstConfirmedAt && run.queueStatus === "confirmed_finished") {
     return "Confirmed " + (Date.now() - Date.parse(run.firstConfirmedAt) < 86400000
       ? relativeAgeShort(run.firstConfirmedAt) : exactDaysAgo(run.firstConfirmedAt));
@@ -3397,6 +3398,7 @@ function cardSignalDateLabel(run) {
 }
 
 function finishSignalTimeLabel(run) {
+  if (run.reportFinishDate) return "Studio finish " + formatDateWithExactAge(run.reportFinishDate);
   if (run.finishEventOccurredAt) return (run.finishEventNotificationAge ? "Estimated " : "") + formatDateTimeWithExactAge(run.finishEventOccurredAt);
   return run.finishEventAt ? "Observed " + formatDateTimeWithExactAge(run.finishEventAt) : "No timestamp";
 }
@@ -3424,6 +3426,7 @@ function testDurationLabel(run) {
 }
 
 function signalEndDate(run) {
+  if (run.reportFinishDate) return run.reportFinishDate + "T00:00:00";
   if (run.finishEventValid !== false && run.finishEventSource && run.finishEventSource !== "metadata" && run.finishEventOccurredAt) return run.finishEventOccurredAt;
   return run.finishDate ? run.finishDate + "T00:00:00" : "";
 }
@@ -3639,9 +3642,8 @@ function channelInitials(value) {
 }
 
 function formatShare(value) {
-  if (typeof value === "number") return `${(value * 100).toFixed(1)}%`;
-  if (value === "no_clear_winner") return "No clear winner";
-  return value || "Blank";
+  if (Number.isFinite(value) && value >= 0 && value <= 1) return `${(value * 100).toFixed(1)}%`;
+  return "Unavailable";
 }
 
 function titleCase(value) {

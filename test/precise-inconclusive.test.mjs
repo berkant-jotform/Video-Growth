@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { evidenceResultLabel, finishEvidence, resultSource } from "../lib/finish-evidence.mjs";
 import { parseStudioNotification } from "../lib/finish-events.mjs";
 import { reviewResultLabel } from "../lib/review-session.mjs";
+import { parseShare, inferWinner } from "../lib/domain.mjs";
 import {
   classifySheetResult, highestShareDescription, projectCanonicalResult, resultDisplayLabel
 } from "../lib/result-semantics.mjs";
@@ -20,6 +21,23 @@ const { cardResult, sheetResultText } = vm.runInNewContext(
 const prefix = "A/B test inconclusive How to Integrate 2Checkout with Jotform: ";
 const views = prefix + "Not enough views to determine a winner.";
 const impressions = prefix + "Not enough impressions to declare a winner.";
+
+test("unavailable shares are not a tie or zero; explicit zero is a measurement", () => {
+  for (const missing of [null, undefined, "", "—", "–", "-", "N/A", "%"]) {
+    assert.equal(parseShare(missing), null);
+  }
+  assert.equal(parseShare(0), 0);
+  assert.equal(parseShare("0%"), 0);
+  for (const unit of ["impressions", "views", "data", "traffic"]) {
+    const text = "Not enough " + unit + " to declare a winner";
+    const raw = "Title only A/B Test report " + text + " Option B won Now visible to all viewers — Watch time share";
+    const result = projectCanonicalResult({finishEventText:raw});
+    assert.equal(result.inconclusiveReason, "insufficient_" + unit);
+    assert.equal(result.explicitWinnerVariant, "");
+    assert.equal(inferWinner({A:parseShare(text)}, {}, [text]).inconclusiveReason, result.inconclusiveReason);
+  }
+  assert.equal(inferWinner({A:parseShare("Performed similarly")}, {}, ["Performed similarly"]).result, "performed_same");
+});
 
 function matched(finishEventText) {
   const event = { finishEventSource: "studio_bell", finishEventText };

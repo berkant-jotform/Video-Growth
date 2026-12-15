@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.2.0";
+globalThis.__youtubeAbTestsConnectorVersion = "2.2.1";
 let suppressPagePush = false;
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
@@ -120,6 +120,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 schedulePageStatusScans();
+// Reports can open long after the editor settles. Only inspect visible report
+// dialogs after an interaction, never click through Studio or send page copy.
+let reportTimer;
+function scheduleReportRead() {
+  if (!/\/video\/[\w-]+\/edit/.test(location.href)) return;
+  window.clearTimeout(reportTimer);
+  reportTimer = window.setTimeout(() => autoSendStudioPageStatus(true), 900);
+}
+document.addEventListener?.("click", scheduleReportRead, true);
+document.addEventListener?.("keydown", event => {
+  if (event.key === "Enter" || event.key === " ") scheduleReportRead();
+}, true);
 window.setInterval(() => {
   if (location.href === currentUrl) return;
   currentUrl = location.href;
@@ -450,9 +462,9 @@ function schedulePageStatusScans() {
   window.setTimeout(autoSendStudioPageStatus, 8000);
 }
 
-async function autoSendStudioPageStatus() {
+async function autoSendStudioPageStatus(reportsOnly = false) {
   if (suppressPagePush || globalThis.__abTemporaryDocument) return;
-  const events = collectStudioPageStatusEvents(detectChannelName());
+  const events = collectStudioPageStatusEvents(detectChannelName(), reportsOnly);
   if (events.length) await chrome.runtime.sendMessage({ type: "studio-notifications", events }).catch(() => {});
 }
 
@@ -489,11 +501,43 @@ async function readVideoStatus({ videoId, channelId, testType, requireRange = tr
   return { ok: false, error: identified ? "No distinct test status on the video." : "Studio channel not confirmed." };
 }
 
-function collectStudioPageStatusEvents(channel) {
+function visibleTestReport(videoId) {
+  const reports = new Map();
+  for (const dialog of queryAllDeep('[role="dialog"],dialog,ytcp-dialog,ytcp-video-experiment-report,ytcp-test-and-compare-report')) {
+    if (!isVisible(dialog) || dialog.closest('[aria-hidden=true],[aria-busy=true],[contenteditable=true]')) continue;
+    const text = collapseText(dialog.innerText || "");
+    const header = text.match(/^(title|thumbnail) only A\/B test report (Not enough (?:views|impressions|data|traffic) to (?:declare|determine) a winner|Performed similarly|Performed the same|No clear winner)\b/i);
+    if (!header || (text.match(/A\/B test report/gi) || []).length !== 1 ||
+        (text.match(/test finished\. ran from /gi) || []).length !== 1 ||
+        (text.match(/watch time share/gi) || []).length < 2) continue;
+    const ids = [...dialog.querySelectorAll("[video-id],[data-video-id],img[src]"), dialog].flatMap(node => [
+      node.getAttribute("video-id"), node.getAttribute("data-video-id"),
+      node.getAttribute("src")?.match(/\/vi(?:_webp)?\/([\w-]{11})\//)?.[1]
+    ]).filter(Boolean);
+    if (!ids.length || ids.some(id => id !== videoId)) continue;
+    const range = text.match(/test finished\. ran from ([^.]{6,75}?) to ([^.]{6,75}?)(?:\.|$)/i);
+    if (!range) continue;
+    const type = header[1].toLowerCase();
+    const rawText = type + " test finished. Ran from " + range[1] + " to " + range[2] + ". " + header[2] + ".";
+    reports.set(rawText, { rawText, type, start: range[1], end: range[2] });
+  }
+  return reports.size === 1 ? [...reports.values()][0] : null;
+}
+
+function collectStudioPageStatusEvents(channel, reportsOnly = false) {
   const videoId = extractVideoId(location.href);
   const channelId = detectChannelId();
   if (!channelId || !videoId || !/^https:\/\/studio\.youtube\.com\/video\/[\w-]+\/edit(?:[/?#]|$)/.test(location.href)) return [];
+  const report = visibleTestReport(videoId);
+  if (report && !studioAccessBlocked()) {
+    return [{ source: "studio_page_status", structuredStatus: true, verifiedStatusElement: true, parserVersion: PARSER_VERSION,
+      testType: report.type, explicitTestType: report.type, runStartText: report.start, runEndText: report.end,
+      notificationId: "page:" + videoId + ":" + report.type + ":" + stableTextId(report.rawText),
+      rawText: report.rawText, url: location.href, videoId, channel, channelId,
+      detectedOutcome: detectNotificationOutcome(report.rawText), observedAt: new Date().toISOString() }];
+  }
   const events = [];
+  if (reportsOnly) return events;
   for (const node of queryAllDeep(STATUS_SELECTOR)) {
     if (!isVisible(node) || node.closest("input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox")) continue;
     const owner = node.closest("[video-id],[data-video-id]");
@@ -775,10 +819,10 @@ function stableNotificationIdentityText(value) {
 
 function detectNotificationOutcome(value) {
   const text = String(value || "");
-  if (/^a\/b test won\b/i.test(text)) return "winner";
-  if (/^a\/b test performed well for all\b/i.test(text)) return "performed_same";
-  if (/not enough (?:views|impressions|data|traffic)/i.test(text)) return "not_enough_views";
-  if (/performed well for all|very similar performance/i.test(text)) return "performed_same";
+  const bell = text.match(/^(?:new notification[.:]?\s*)?(?:(?:your )?(?:title|thumbnail) )?a\/b test (won|performed well for all|inconclusive)\b/i);
+  if (bell) return {won:"winner", "performed well for all":"performed_same", inconclusive:"inconclusive"}[bell[1].toLowerCase()];
+  if (/not enough (?:views|impressions|data|traffic)/i.test(text)) return "inconclusive";
+  if (/performed well for all|very similar performance|performed similarly|performed the same/i.test(text)) return "performed_same";
   if (/completed with no winner|no winner|no clear|inconclusive/i.test(text)) return "inconclusive";
   if (/a\/b test won|updated your video to use the winner/i.test(text)) return "winner";
   return "unknown";
