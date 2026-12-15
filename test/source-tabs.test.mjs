@@ -168,7 +168,7 @@ test("only test-start headers qualify; published dates and thumbnail inventory a
     ["2026-01-01", video, "First", "Second", ""],
     ["2026-01-01", video, "First", "Second", "2026-01-08"]
   ] };
-  assert.deepEqual(filterMixedInventory(parse(sheet), sheet), []);
+  assert.deepEqual(filterMixedInventory(parse(sheet), sheet).map(row => row.startDate), ["2026-01-08"]);
   const inventory = { title: ads, values: [["Video URL", "Spend"], [video, 200]] };
   assert.deepEqual(filterMixedInventory(parse(inventory), inventory), []);
 });

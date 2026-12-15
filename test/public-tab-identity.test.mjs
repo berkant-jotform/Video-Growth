@@ -31,7 +31,7 @@ async function read({ edit = caption(title), manifest = item(title, "42"), body 
       calls.push(url);
       if (url === root + "/edit?usp=sharing") return new Response(edit);
       if (url === root + "/htmlview") return new Response(manifest);
-      if (url.startsWith(root + "/gviz/tq?")) {
+      if (url.startsWith(root + "/gviz/tq?") || url.startsWith(root + "/export?format=csv&")) {
         const gid = new URL(url).searchParams.get("gid");
         return new Response(typeof body === "function" ? body(gid) : body, { headers: { "Content-Type": "text/csv" } });
       }
@@ -61,6 +61,7 @@ test("generic tab names require title source context before recovering hidden li
     const [other] = await read({ edit, sourceKind, calls });
     assert.equal(other.values[1][2], row[2]);
     assert.equal(calls.length, 2);
+    if (sourceKind === "thumbnail") assert.equal(calls[1], root + "/export?format=csv&gid=42");
   }
 });
 

@@ -512,27 +512,35 @@ export default function DetectorPage({ session }) {
     return current;
   }
 
-  async function checkForFinishedTests(channels, testType = scanType) {
+  async function checkForFinishedTests({ channels: requested, testType: requestedType = scanType, full = false } = {}) {
     if (activeScanIdRef.current || checkRunning.current) return;
-    if (activeConnectorJobIdRef.current) return checkStudioOnly(activeConnectorJobIdRef.current);
+    if (activeConnectorJobIdRef.current) {
+      if (full) setNotice("Resuming the previous Studio check. Run Full refresh again when it finishes.");
+      return checkStudioOnly(activeConnectorJobIdRef.current);
+    }
     checkRunning.current = true;
     cancelRequestedRef.current = false;
     setStoppingScan(false);
     setError("");
     try {
-      const personal = channels ? null : await liveScope();
-      channels ||= personal?.channels || manualChannels;
+      // An empty channel list means every configured channel on both endpoints.
+      const personal = full || requested ? null : await liveScope();
+      const channels = full ? [] : requested || personal?.channels || manualChannels;
+      const testType = full ? "all" : requestedType;
       const outcome = await runFinishCheckWorkflow({
         initialRuns: displayedRuns.current, channels, testType,
         checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, onProgress, channels, testType, personal }),
         refreshQueue: (onDashboardRead) => runScanRequest({
-          onDashboardRead, channels, testType, refreshThumbnails:false, label:"selected scope"
+          onDashboardRead, channels, testType, refreshThumbnails: full && refreshThumbnails,
+          label: full ? "full refresh" : "selected scope"
         }),
         refreshDashboard: () => refresh({ notify: true }),
         onStage: stage => setCheckOperation({ ...stage, channels, testType }),
         shouldStop: () => cancelRequestedRef.current || lifetime.current.signal.aborted
       });
-      notifyCheck(outcome.operation, outcome.refreshResult?.payload?.warnings?.length);
+      if (!outcome.refreshResult?.detached && !lifetime.current.signal.aborted) {
+        notifyCheck(outcome.operation, outcome.refreshResult?.payload?.warnings?.length);
+      }
     } catch (error) {
       setError(error.message);
     } finally {
@@ -541,25 +549,10 @@ export default function DetectorPage({ session }) {
     }
   }
 
-  async function fullRefresh() {
-    if (activeScanIdRef.current || checkRunning.current) return;
-    setCheckOperation(null);
-    cancelRequestedRef.current = false;
-    setStoppingScan(false);
-    const result = await runScanRequest({
-      channel: "all",
-      testType: "all",
-      refreshThumbnails,
-      label: "full refresh"
-    });
-    if (!result.detached) notifyCheck({refresh:result.ok?"ok":"error", stopped:result.cancelled}, result.payload?.warnings?.length);
-    return result;
-  }
-
   function scanChannelNow(channels) {
     if (!channels.length || activeScanIdRef.current || checkRunning.current) return;
     window.scrollTo({ top:0, behavior:window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-    return checkForFinishedTests(channels, "all");
+    return checkForFinishedTests({ channels, testType: "all" });
   }
 
   async function runScanRequest({ channel = "all", channels = [], testType = "all", refreshThumbnails = false, label = "", onDashboardRead } = {}) {
@@ -1196,7 +1189,10 @@ export default function DetectorPage({ session }) {
   const primaryScanChannels = channels.filter((item) => item === "all" || isPrimaryScanChannel(item));
   const extraScanChannels = channels.filter((item) => item !== "all" && !isPrimaryScanChannel(item));
   const coveredChannels = coverageChannelNames({connectorConfig, runs: [], selectedChannels: scanChannels});
-  const recentPassiveStudioData = hasFreshConnectorData(connectorStatus, checkOperation?.channels?.length ? checkOperation.channels : coveredChannels, clock, undefined, checkOperation?.testType || scanType);
+  const checkedChannels = checkOperation?.channels
+    ? coverageChannelNames({ connectorConfig, runs: [], selectedChannels: checkOperation.channels })
+    : coveredChannels;
+  const recentPassiveStudioData = hasFreshConnectorData(connectorStatus, checkedChannels, clock, undefined, checkOperation?.testType || scanType);
   const failedScan = lastScan?.status === "failed" || staleScan(lastScan, clock);
   const needsUpdate = connectorStatus.some(d=>d.active && isOlderVersion(d.version,LATEST_EXTENSION_VERSION)) &&
     !connectorStatus.some(d=>d.active && !isOlderVersion(d.version,LATEST_EXTENSION_VERSION));
@@ -1427,18 +1423,18 @@ export default function DetectorPage({ session }) {
         {scanTools && <DetectorDialog panel label="Scan tools and diagnostics" onClose={() => setScanTools(false)}>
           <div className="scan-tools-sheet">
             <header><h2>Scan tools</h2><button className="icon-button" title="Close scan tools" onClick={() => setScanTools(false)}><X size={18}/></button></header>
-            <p className="muted">{scanScopeSummary(scanChannels,scanType)}</p>
           <div className="detector-operations-content">
             <div className="advanced-scan-actions">
-              <button className="secondary-button full-refresh-button" onClick={() => { setScanTools(false); fullRefresh(); }} disabled={scanning || checkOperation?.running}>
+              <button className="secondary-button full-refresh-button" onClick={() => { setScanTools(false); checkForFinishedTests({ full: true }); }} disabled={scanBusy}>
                 <RefreshCw size={17} /> Full refresh all sources
               </button>
               <label className="refresh-thumb-toggle">
                 <input type="checkbox" checked={refreshThumbnails} onChange={(event) => setRefreshThumbnails(event.target.checked)} />
                 Rebuild thumbnail previews during full refresh
               </label>
-              <p>Full refresh checks all sources and previews missing rows without removing them.</p>
+              <p>Checks Studio, Sheets and YouTube for all channels and test types. Missing rows are previewed, not removed.</p>
             </div>
+            <p className="muted">Studio-only check: {scanScopeSummary(scanChannels, scanType)}</p>
             <ExtensionQuickCheck
               request={extensionRequest}
               bridge={extensionBridge}
@@ -1629,10 +1625,10 @@ function QueueTrustState({ operation, scan, recentPassiveStudioData = false }) {
     <div className="queue-trust-state" role="status">
       {studioUnavailable ? (
         <span className="studio-incomplete">
-          <strong>{recentPassiveStudioData ? "Live Studio check missed" : "Sheet-only refresh"}</strong>
+          <strong>Live Studio check missed</strong>
           {recentPassiveStudioData
-            ? "Recent passive Studio signals are included, but this click did not perform a fresh bell read."
-            : "Studio signals were unavailable, so newly finished tests may be missing."}
+            ? "Recent Studio signals are included, but this check could not verify a fresh read."
+            : "A fresh Studio read was not verified. Newly finished tests may be missing."}
         </span>
       ) : null}
       {cachedWarnings.length ? (

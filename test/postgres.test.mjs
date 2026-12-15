@@ -36,6 +36,130 @@ const event = {
   rawText: "A/B test performed well for all Creating forms with Claude: Results with very similar performance"
 };
 test.after(() => db.close());
+
+test("verified tabs project missing rows and corrected dates without retiring history on a partial scan", async () => {
+  const { shadowedSheetRuns, unparsedSourceRows } = await import("../lib/scan-projection.js");
+  const { parseSheetRecords } = await import("../lib/domain.mjs");
+  await repo.lastScanRun();
+  const scanId = "per-tab";
+  const sourceKind = "thumbnail";
+  const title = "2 - Jotform -  A/B";
+  const manual = "Manuel Podo A/B";
+  const tab = { sourceKind, spreadsheetId: "projection-root", externalTabId: "234522420", title,
+    providerTitle: title + " ", mode: "active", recognized: true, identityVerified: true, readStatus: "fresh",
+    testRows: 1, unparsedRows: unparsedSourceRows([["URL"], ["video"], [], ["unparsed"]], [{ rowNumber: 2 }]) };
+  assert.deepEqual(tab.unparsedRows, [1, 4]);
+  const legacy = { ...tab, externalTabId: "" };
+  const archive = { ...legacy, title: manual, providerTitle: manual + " ", mode: "archive", manualComparison: true, testRows: 0 };
+  const child = { ...tab, title: "YouTube A/B", providerTitle: "YouTube A/B", spreadsheetId: "projection-child",
+    externalTabId: "0", testRows: 8, unparsedRows: [1] };
+  const tabs = [tab, archive, child];
+  const counts = { scope: { channels: [], testType: "all" }, channelFiltered: false,
+    sourceReadIncomplete: true, sheetTabs: tabs };
+  const progress = () => JSON.stringify({ stage: "finish_signals", counts });
+  await sql`INSERT INTO scan_runs(scan_id, started_at, status, progress) VALUES
+    ('per-tab-old', now()-interval '2 days','ok','{}'), (${scanId},now(),'running',${progress()}::jsonb)`;
+  await repo.syncSourceInventory({ sourceKind, scanId: "per-tab-old", tabs: [legacy],
+    workbookReports: [{ spreadsheetId: tab.spreadsheetId, status: "fresh" }] });
+  await repo.syncSourceInventory({ sourceKind, scanId, tabs, workbookReports: [
+    { spreadsheetId: tab.spreadsheetId, status: "partial" },
+    { spreadsheetId: child.spreadsheetId, status: "fresh" },
+    { spreadsheetId: "unrelated", status: "failed" }
+  ] });
+  const insert = (key, location, number, video, start, fresh = false, payload = {}, owner = key) =>
+    sql`INSERT INTO test_runs(test_run_id,test_id,content_hash,video_id,source_kind,spreadsheet_id,
+        sheet_name,external_tab_id,row_number,test_type,status,start_date,last_seen_scan_id,source_payload)
+      VALUES (${key},${owner},${owner + "-hash"},${video},'thumbnail',${location.spreadsheetId},
+        ${location.title},${location.externalTabId},${number},'thumbnail','running',${start}::date,
+        ${fresh ? scanId : "per-tab-old"},${JSON.stringify(payload)}::jsonb)`;
+  await insert("gone", legacy, 37, "DYOoTEDqUyk", "2020-01-01");
+  await insert("comparison-copy", archive, 37, "DYOoTEDqUyk", "2020-01-01", false, {}, "gone");
+  await insert("skipped-cell", tab, 4, "Skipped0001", "2020-01-02");
+  await insert("incomplete-cell", tab, 5, "Missing0001", null);
+  await insert("moved", tab, 6, "Moved000001", "2020-01-01");
+  await insert("current", tab, 2, "Moved000001", "2020-01-01", true);
+  const headers = ["URL","Thumbnail","Thumbnail B","Title","Publish Date","Organic Views",
+    "Impression","Impression CTR","Watch Time","Average View Duration","Notes",
+    "Test Start Date","Thumbnail A","Thumbnail B"];
+  const values = [headers, ...Array.from({length:8}, (_, i) => [
+    "https://youtu.be/" + (i === 0 || i === 7 ? "dgVaB2olgA4" : "ChildTest0" + i),
+    "","","Title " + i,"2020-01-01","123","","","","","",
+    i === 7 ? "2020-03-07" : "2020-03-06","53.9%","46.1%"
+  ])];
+  const parsed = parseSheetRecords({ values, sourceKind, spreadsheetId: child.spreadsheetId,
+    sheetName: child.title, externalTabId: "0", today: "2020-03-07" });
+  assert.equal(parsed.length, 8);
+  for (const run of parsed) {
+    const displayStart = run.rowNumber === 9 ? "March 7" : "March 6";
+    assert.equal(run.startDate, run.rowNumber === 9 ? "2020-03-07" : "2020-03-06");
+    const published = run.rowNumber % 2 ? "2020-01-01" : "";
+    const oldPayload = { headers, row: run.sourcePayload.row.with(4, published).with(11, displayStart) };
+    await insert("prior-" + run.rowNumber, child, run.rowNumber, run.videoId, published || null, false, oldPayload);
+    await insert("fixed-" + run.rowNumber, child, run.rowNumber, run.videoId, run.startDate, true,
+      { ...run.sourcePayload, displayStart });
+  }
+  await sql`UPDATE test_runs SET status='missing_data', troubles='[{"code":"missing_start_date"}]'
+    WHERE test_run_id LIKE 'prior-%' AND start_date IS NULL`;
+  await sql`UPDATE test_runs SET status='result_logged' WHERE test_run_id LIKE 'fixed-%'`;
+  const hidden = async (active = "") => [...await shadowedSheetRuns(sql, active)].sort();
+  const expected = ["comparison-copy", "gone", ...parsed.map(r => "prior-" + r.rowNumber)];
+  assert.deepEqual(await hidden(), []);
+  assert.deepEqual(await hidden(scanId), expected);
+  await sql`UPDATE scan_runs SET status='ok' WHERE scan_id=${scanId}`;
+  assert.deepEqual(await hidden(), expected);
+  await sql`UPDATE source_tabs SET external_tab_id='different' WHERE last_seen_scan_id='per-tab-old'`;
+  assert.ok(!(await hidden()).includes("gone"));
+  await sql`UPDATE source_tabs SET external_tab_id='' WHERE last_seen_scan_id='per-tab-old'`;
+  await sql`UPDATE test_runs SET external_tab_id='different' WHERE test_run_id='gone'`;
+  assert.ok(!(await hidden()).includes("gone"));
+  await sql`UPDATE test_runs SET external_tab_id='' WHERE test_run_id='gone'`;
+  assert.equal((await repo.listQueue()).some(row => row.videoId === "DYOoTEDqUyk"), false);
+  assert.equal((await repo.listConnectorActiveRuns()).some(row => row.videoId === "DYOoTEDqUyk"), false);
+  assert.equal((await repo.listFinishSignalMatchCandidates()).some(row => row.videoId === "DYOoTEDqUyk"), false);
+  assert.equal((await sql`SELECT 1 FROM test_runs WHERE last_seen_scan_id='per-tab-old'
+    AND status IN ('running','missing_data')`).length, 13);
+
+  const publish = () => sql`UPDATE scan_runs SET progress=${progress()}::jsonb WHERE scan_id=${scanId}`;
+  for (const changes of [{ testRows: 2 }, { identityVerified: false }, { readStatus: "partial" },
+    { readError: "unreadable" }, { unparsedRows: [37] }, { unparsedRows: undefined }, { externalTabId: "2" }]) {
+    tabs[0] = { ...tab, ...changes };
+    await publish();
+    const result = await hidden();
+    assert.ok(!result.includes("gone"), JSON.stringify(changes));
+    assert.ok(result.includes("prior-2"));
+  }
+  tabs[0] = tab;
+  tabs.push(tab);
+  await publish();
+  assert.ok(!(await hidden()).includes("gone"));
+  tabs.pop();
+  counts.channelFiltered = true;
+  await publish();
+  assert.ok(!(await hidden()).includes("gone"));
+  counts.channelFiltered = false;
+  await publish();
+  await sql`INSERT INTO scan_runs(scan_id,started_at,status,progress)
+    VALUES ('per-tab-filtered',now()+interval '1 minute','ok','{"counts":{"channelFiltered":true}}')`;
+  await sql`UPDATE test_runs SET last_seen_scan_id='per-tab-filtered' WHERE test_run_id IN ('current','fixed-2')`;
+  assert.deepEqual(await hidden(), expected);
+  await sql`UPDATE test_runs SET source_payload=jsonb_set(source_payload,'{row,11}','"March 7"')
+    WHERE test_run_id='prior-2'`;
+  await sql`UPDATE test_runs SET start_date='2019-03-06' WHERE test_run_id='prior-5'`;
+  await sql`INSERT INTO finish_events(event_id,event_hash,source,processing_status,test_run_id,test_id)
+    VALUES ('protect-signal','protect-signal','studio_bell','matched','prior-4','prior-4')`;
+  await sql`INSERT INTO test_actions(action_id, test_run_id, test_id, actor_name, action)
+    VALUES ('protect-prior','prior-3','prior-3','Reviewer','A')`;
+  assert.deepEqual(await hidden(), expected.filter(id => !["prior-2","prior-3","prior-4","prior-5"].includes(id)));
+  await sql`UPDATE scan_runs SET status='failed' WHERE scan_id=${scanId}`;
+  assert.deepEqual(await hidden(scanId), []);
+  await db.exec(`DELETE FROM finish_events WHERE event_id='protect-signal';
+    DELETE FROM test_actions WHERE action_id='protect-prior';
+    DELETE FROM test_runs WHERE last_seen_scan_id IN ('per-tab','per-tab-old','per-tab-filtered');
+    DELETE FROM source_tabs WHERE last_seen_scan_id IN ('per-tab','per-tab-old');
+    DELETE FROM source_workbooks WHERE last_seen_scan_id='per-tab';
+    DELETE FROM scan_runs WHERE scan_id IN ('per-tab','per-tab-old','per-tab-filtered')`);
+});
+
 test("independent verification starts once, never writes finish events and stops after 21 days",async()=>{
   await repo.lastScanRun();
   const {recordStudioAudit,getStudioAudit} = await import("../lib/studio-audit.js");
@@ -332,4 +456,42 @@ test("a previously reviewed title shields only a replay, not a new test or an un
   await sql`UPDATE finish_events SET notification_age='3 weeks ago' WHERE event_id='repeat'`;
   await sql`UPDATE test_actions SET undone_at=NOW() WHERE action_id='old-choice'`;
   assert.equal(await hidden(),false);
+});
+
+test("Jotform Studio-only title finishes reach Review, close and stay closed on replay", async () => {
+  const { checkJotformStudioFinish } = await import("./fixtures/jotform-studio-finish.mjs");
+  await checkJotformStudioFinish(repo, sql);
+});
+
+test("unavailable Blob falls back to deduplicated authenticated previews without inline queue bytes", async () => {
+  const sharp = (await import("sharp")).default;
+  const { createHash } = await import("node:crypto");
+  const { createPreviewStore, previewHash, readCachedPreview } = await import("../lib/preview-cache.js");
+  const buffer = await sharp({ create: { width: 1280, height: 720, channels: 3, background: "red" } }).png().toBuffer();
+  const imageSha256 = createHash("sha256").update(buffer).digest("hex");
+  let attempts = 0;
+  const store = createPreviewStore(async () => { attempts++; throw Error("access denied"); });
+  const url = await store.store({ buffer, imageSha256 });
+  assert.equal(await store.store({ buffer, imageSha256 }), url);
+  assert.equal(attempts, 1);
+  assert.equal(previewHash(url), imageSha256);
+  assert.equal(previewHash(url + "&url=bad"), "");
+  assert.equal(await store.persist([{ url }, { url }]), 1);
+  const bytes = await readCachedPreview(imageSha256);
+  const meta = await sharp(bytes).metadata();
+  assert.deepEqual([meta.width, meta.height, meta.format], [640, 360, "webp"]);
+  assert.equal(await readCachedPreview("../bad"), null);
+});
+
+test("historical anonymous notifications remain linked to their retired source", async () => {
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+    row_number,test_type,status,updated_at) VALUES ('old-sheet','retired-test','Review12345','thumbnail',
+    'prior','Archive',3,'thumbnail','source_removed','2026-07-10')`;
+  await sql`INSERT INTO finish_events(event_id,event_hash,test_run_id,test_id,source,matched_confidence,
+    raw_text,processing_status,observed_at) VALUES ('old-anonymous','old-anonymous','old-sheet','retired-test',
+    'studio_bell','title','A/B test performed well for all How to Add Google Reviews to WordPress: Results with very similar performance',
+    'matched','2026-06-30')`;
+  await repo.revalidateMatchedFinishEvents();
+  const [old] = await sql`SELECT processing_status,test_run_id FROM finish_events WHERE event_id='old-anonymous'`;
+  assert.deepEqual(old, { processing_status:"matched", test_run_id:"old-sheet" });
 });
