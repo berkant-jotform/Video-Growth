@@ -143,6 +143,24 @@ test("both possible cards render case controls and never link a guessed video", 
       assert.ok(html.includes(label), label);
     }
     assert.doesNotMatch(html, /\/video\/|Save decision|No clear/);
+    for (const verificationVideoId of ["XgdUcA-kzrc", "krJaN6fP6uw"]) {
+      const sameVideo = { ...signal, videoId: "", verificationVideoId, verificationStatus: "unresolved" };
+      const card = renderToStaticMarkup(React.createElement(PossibleCard, { run: sameVideo, board }));
+      assert.ok(card.includes(`href="https://studio.youtube.com/video/${verificationVideoId}/edit"`));
+      assert.match(card, /Open Studio/);
+      assert.match(card, /Possible finish/);
+      assert.equal(cases.caseOwner(sameVideo).videoId, "");
+    }
   }
   assert.equal(studioDestination({ ...run, youtubeChannelId: "" }), "https://studio.youtube.com/");
+});
+
+test("inspection links reject untrusted targets and never override direct video evidence", () => {
+  const possible = { ...signal, verificationVideoId: "XgdUcA-kzrc" };
+  const channel = `https://studio.youtube.com/channel/${signal.youtubeChannelId}/videos`;
+  assert.equal(studioDestination({ ...possible, videoId: "krJaN6fP6uw" }), "https://studio.youtube.com/video/krJaN6fP6uw/edit");
+  assert.equal(studioDestination({ ...possible, uncertainVideo: true }), channel);
+  assert.equal(studioDestination({ ...possible, verificationVideoId: "../bad/path" }), channel);
+  assert.equal(studioDestination({ ...possible, youtubeChannelId: "" }), "https://studio.youtube.com/");
+  assert.equal(studioDestination({ ...possible, queueStatus: "confirmed_finished" }), channel);
 });

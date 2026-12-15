@@ -505,6 +505,29 @@ test("historical anonymous notifications remain linked to their retired source",
   assert.deepEqual(old, { processing_status:"matched", test_run_id:"old-sheet" });
 });
 
+test("unlinked bells navigate to the shared video only when candidate tests agree", async () => {
+  const { classifyUnlinked } = await import("../lib/inbox.js");
+  const { digestRows } = await import("../lib/notifications.js");
+  const { studioDestination } = await import("../lib/studio-url.mjs");
+  const signal = { youtubeChannelId: "UC" + "a".repeat(22), channel: "Jotform", firstObservedAt: "2026-12-10T00:00:00Z" };
+  const event = { eventId: "bell", channelId: signal.youtubeChannelId, channel: signal.channel,
+    source: "notification_row", observedAt: signal.firstObservedAt, notificationAge: "1 day ago",
+    rawText: "A/B test inconclusive What is a Chatbot: Not enough views to determine a winner" };
+  const candidate = { videoTitle: "What is a Chatbot", videoId: "krJaN6fP6uw", channel: signal.channel,
+    youtubeChannelId: event.channelId, testType: "thumbnail", testRunId: "old", testId: "old" };
+  for (const videoId of [candidate.videoId, "XgdUcA-kzrc"]) {
+    const run = classifyUnlinked({ ...signal, videoId: "" }, event, [candidate,
+      { ...candidate, testRunId: "other", testId: "other", videoId }], new Map());
+    assert.equal(run.queueStatus, "possible_finish");
+    assert.equal(run.candidateTestRunIds.length, 2);
+    assert.equal(run.videoId, "");
+    const expected = videoId === candidate.videoId ? "https://studio.youtube.com/video/krJaN6fP6uw/edit" :
+      `https://studio.youtube.com/channel/${event.channelId}/videos`;
+    assert.equal(studioDestination(run), expected);
+    assert.equal(digestRows({ queue: [{ ...run, verificationStatus: "unresolved" }] })[0].studioUrl, expected);
+  }
+});
+
 test("fresh bell on a closed, undated attempt: one shared case, reviewer wins over late worker, undo and replay",async () => {
   process.env.SESSION_SECRET = crypto.randomUUID();
   const {listInbox}=await import("../lib/inbox.js");

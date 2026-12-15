@@ -25,7 +25,7 @@ export function CaseFacts({ run }) {
 }
 
 export function PossibleCard({ run, onDetails, onResolve, busy, board }) {
-  const destination = studioDestination({ ...run, videoId: caseOwner(run).videoId });
+  const destination = studioDestination(run);
   return <article className={`fc-card ${board ? "fc-board" : ""}`} data-case-id={run.caseId}>
     <div className="fc-badges">
       <strong><CircleHelp size={15}/>{reviewResultLabel(run)}</strong>
