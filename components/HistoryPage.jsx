@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Download, ExternalLink, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
+import { CheckCircle2, Download, ExternalLink, History, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { REVIEW_OUTCOMES, reviewActionLabel, reviewOutcomeValue } from "@/lib/review-outcomes.mjs";
 import HistoryExportDrawer from "@/components/HistoryExportDrawer.jsx";
@@ -28,6 +28,7 @@ export default function HistoryPage({ session }) {
   const correctionTrigger = useRef(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
+  const [undoable, setUndoable] = useState(null);
   const pending = useRef(false);
   const [exportStatus, setExportStatus] = useState({ enabled: false, recent: [] });
   const [exportOpen, setExportOpen] = useState(false);
@@ -108,6 +109,7 @@ export default function HistoryPage({ session }) {
     correctionTrigger.current = trigger;
     setError("");
     setNotice("");
+    setUndoable(null);
     setRetestChecked(false);
     setCorrecting(item.action.actionId);
     setCorrection(reviewOutcomeValue(item.action.action, item.action.note));
@@ -154,6 +156,11 @@ export default function HistoryPage({ session }) {
           ? "This decision changed. Check the latest entry before correcting it."
           : payload.error || "Correction could not be verified. Check the latest entry.");
       }
+      if (payload.corrected && payload.undoToken && (payload.actionId || payload.resolutionId)) {
+        setUndoable({
+          actionId: payload.actionId, resolutionId: payload.resolutionId, undoToken: payload.undoToken
+        });
+      }
       setNotice(payload.conflict ? "The decision still conflicts with the recorded result."
         : payload.duplicate ? "This decision was already recorded." : "Correction saved.");
     } catch (saveError) {
@@ -161,6 +168,34 @@ export default function HistoryPage({ session }) {
         : saveError.message || "Could not save correction.");
     } finally {
       setCorrecting("");
+      await load();
+      pending.current = false;
+      setSaving(false);
+    }
+  }
+
+  async function undoCorrection() {
+    if (!undoable || pending.current || loading || loadError) return;
+    pending.current = true;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    setUndoable(null);
+    try {
+      const response = await fetch("/api/actions/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(undoable)
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) {
+        throw new Error(response.status === 409 ? "The decision changed. Check the latest entry."
+          : "Undo could not be verified. Check the latest entry.");
+      }
+      setNotice("Correction undone. Previous decision restored.");
+    } catch (undoError) {
+      setError(undoError instanceof TypeError ? "Undo status unknown. Check the latest decision." : undoError.message);
+    } finally {
       await load();
       pending.current = false;
       setSaving(false);
@@ -242,7 +277,14 @@ export default function HistoryPage({ session }) {
           </div>
         </fieldset>
 
-        {notice ? <p className="history-notice" role="status">{notice}</p> : null}
+        {notice ? <div className="history-notice" role="status">
+          {notice} {undoable ? (
+            <button type="button" className="quiet-button compact-button" onClick={undoCorrection}
+              disabled={loading || saving || Boolean(loadError)}>
+              <Undo2 size={15} /> Undo correction
+            </button>
+          ) : null}
+        </div> : null}
         {error ? <div className="error-banner" role="alert">{error}</div> : null}
         {loadError ? (
           <div className="error-banner" role="alert">
@@ -254,7 +296,7 @@ export default function HistoryPage({ session }) {
         ) : null}
         <section className="history-list" aria-busy={loading}>
           {filtered.map((item) => (
-            <article className={`history-item ${item.action.undoneAt ? "undone" : ""}`} key={`${item.action.actionId}-${item.testRunId}`}>
+            <article className={`history-item ${item.action.status}`} key={`${item.action.actionId}-${item.testRunId}`}>
               <div className="history-item-main">
                 <div className="history-item-meta">
                   <span className={`type-pill ${item.testType || "unknown"}`}>{titleCase(item.testType || "unknown")}</span>
@@ -264,12 +306,15 @@ export default function HistoryPage({ session }) {
                 </div>
                 <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId || "Untitled test"}</h3>
                 <p>{item.videoId || "Video ID unavailable"}</p>
+                {item.action.undoneAt ? (
+                  <p>
+                    {item.action.status === "undone" ? "Undone" : "Replaced"} by {item.action.undoneBy || "reviewer"}{" "}
+                    <time dateTime={item.action.undoneAt}>{formatDateTime(item.action.undoneAt)}</time>
+                  </p>
+                ) : null}
               </div>
               <div className="history-action">
-                <span className={`history-outcome ${actionTone(item.action.action)}`}>
-                  {item.action.undoneAt ? <Undo2 size={15} /> : <CheckCircle2 size={15} />}
-                  {item.action.undoneAt ? `Undone: ${labelAction(item.action.action, item.action.note)}` : labelAction(item.action.action, item.action.note)}
-                </span>
+                <HistoryOutcome action={item.action} />
                 <div className="history-reviewer">
                   <strong>{item.action.actorName || "Reviewer"}</strong>
                   <time dateTime={item.action.createdAt}>{formatDateTime(item.action.createdAt)}</time>
@@ -282,9 +327,8 @@ export default function HistoryPage({ session }) {
                       ? cancelCorrection() : startCorrection(item, event.currentTarget)}>
                     <Pencil size={14} /> Correct
                   </button>
-                ) : <small>{item.action.undoneAt ? `Undone by ${item.action.undoneBy || "reviewer"}`
-                  : item.currentActionId && item.currentActionId !== item.action.actionId ? "Earlier decision" : "Read-only"}</small>}
-                {item.videoId || item.unregistered ? (
+                ) : <small>Read-only</small>}
+                {studioVideoLink(item.videoId) !== "https://studio.youtube.com" ? (
                   <a className="secondary-button compact-button" href={studioVideoLink(item.videoId)} target="_blank" rel="noreferrer">
                     <ExternalLink size={15} /> Open Studio
                   </a>
@@ -354,6 +398,16 @@ export default function HistoryPage({ session }) {
   );
 }
 
+function HistoryOutcome({ action }) {
+  const Icon = action.status === "current" ? CheckCircle2 : action.status === "undone" ? Undo2 : History;
+  return (
+    <span className={`history-outcome ${action.status === "current" ? actionTone(action.action) : "neutral"}`}>
+      <Icon size={15} />
+      {titleCase(action.status)}: {labelAction(action.action, action.note)}
+    </span>
+  );
+}
+
 function studioVideoLink(videoId) {
   return /^[A-Za-z0-9_-]{11}$/.test(videoId || "")
     ? `https://studio.youtube.com/video/${videoId}/edit`
@@ -362,6 +416,7 @@ function studioVideoLink(videoId) {
 
 function canEdit(item) {
   return Boolean(item.canCorrect && item.testRunId && item.action?.actionId && !item.action.undoneAt &&
+    (!item.action.status || item.action.status === "current") &&
     item.currentActionId === item.action.actionId);
 }
 

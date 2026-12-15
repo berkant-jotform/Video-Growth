@@ -9,6 +9,14 @@ import {
   parseIsoDurationSeconds
 } from "../lib/youtube.js";
 
+test("a close search result or an exact title on another channel cannot establish a video ID", () => {
+  const event = { videoTitle: "How to Add a Date Picker to Your Form", channelId:"UC-example" };
+  const hit = { videoId:"dLqYabkbM6U", title:"How to Add a Birth Date Picker Widget to Your Form", channelId:event.channelId, score:0.93 };
+  assert.equal(isTrustedYouTubeSearchCandidate(event,hit),false);
+  assert.equal(isTrustedYouTubeSearchCandidate(event,{...hit,title:event.videoTitle,channelId:"UC-other"}),false);
+  assert.equal(isTrustedYouTubeSearchCandidate(event,{...hit,title:event.videoTitle}),true);
+});
+
 test("finds and caches YouTube video candidates by title", async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;

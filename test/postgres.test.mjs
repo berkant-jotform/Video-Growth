@@ -201,10 +201,87 @@ test("a reviewed Studio finish follows a matching row, never replaces another de
       VALUES (${id},${id},${id},'thumbnail','book','Late',${existing?2:3},'thumbnail','running',
         'Jotform','Creating forms with Claude','2026-11-26')`;
     if (existing) await repo.completeTestRun({testRunId:id,actorName:"CD",action:"A"});
-    const merged = await repo.reconcileAppManagedRunsWithSheets();
+    const outside = await repo.reconcileAppManagedRunsWithSheets({freshRunIds:new Set(["other"])});
+    assert.equal(outside.length, 0);
+    const merged = await repo.reconcileAppManagedRunsWithSheets({freshRunIds:new Set([id])});
     assert.equal(merged.some(m=>m.sheetRunId===id),!existing);
     const [decision] = await sql`SELECT test_run_id FROM test_actions WHERE action_id=${saved.actionId}`;
     assert.equal(decision.test_run_id,existing ? created.testRunId : id);
     assert.ok(!(await repo.listQueue()).some(run=>run.videoId===id));
   }
+});
+
+test("a legacy reviewed bell replay stays closed after a partial scan and later age changes", async () => {
+  const videoId = "hrkMU4oXRgk";
+  const rawText = "A/B test performed well for all How to Add a Barcode Scanner to Your Form: Results with very similar performance.";
+  const input = {...event, videoId, rawText, notificationId:"aria:demo", notificationAge:"3 weeks ago",
+    observedAt:new Date(Date.now()-86400000).toISOString()};
+  const [first] = await repo.recordConnectorEvents({events:[input]});
+  await repo.completeTestRun({testRunId:first.testRunId, actorName:"BG", action:"B"});
+  await sql`UPDATE test_runs SET test_type='title' WHERE test_run_id=${first.testRunId}`;
+  // Seed a pre-upgrade duplicate without using the new ingress guard.
+  await sql`INSERT INTO logical_tests (test_id) VALUES ('replayed')`;
+  await sql`INSERT INTO test_runs (test_run_id,test_id,video_id,source_kind,spreadsheet_id,
+      sheet_name,row_number,test_type,status,channel,video_title)
+      VALUES ('duplicate','replayed',${videoId},'app_registry','','App registry',0,'unknown','needs_review',
+        'Jotform','How to Add a Barcode Scanner to Your Form')`;
+  await sql`INSERT INTO finish_events(event_id,event_hash,source,channel_id,raw_text,notification_age,
+    test_id,test_run_id,processing_status,video_id)
+    VALUES ('copy','hash-copy','studio_accessibility_label',${input.channelId},${rawText},
+      '3 weeks ago','replayed','duplicate','matched',${videoId})`;
+  assert.deepEqual(await repo.consolidateDuplicateAppManagedRuns({channels:["Apps"]}), []);
+  assert.equal((await repo.consolidateDuplicateAppManagedRuns({channels:["Jotform"],testType:"thumbnail"})).length, 1);
+  assert.deepEqual(await repo.consolidateDuplicateAppManagedRuns(), []);
+  const [link] = await sql`SELECT e.test_run_id,e.processing_status,a.action FROM finish_events e
+    JOIN test_actions a USING(test_id,test_run_id) WHERE e.event_id='copy'`;
+  assert.deepEqual(link, {test_run_id:first.testRunId,processing_status:"superseded",action:"B"});
+  const [again] = await repo.recordConnectorEvents({events:[{...input,observedAt:new Date().toISOString()}]});
+  assert.equal(again.processingStatus,"duplicate");
+  assert.equal(again.testRunId,first.testRunId);
+  assert.ok(!(await repo.listQueue()).some(run=>run.videoId===videoId));
+});
+
+test("same-cell corrections supersede only incomplete copies and never erase evidence", async () => {
+  const { shadowedSheetRuns } = await import("../lib/scan-projection.js");
+  await sql`INSERT INTO scan_runs(scan_id,started_at,status) VALUES
+    ('old-copy',now()-interval '2 days','ok'), ('new-copy',now(),'failed')`;
+  await sql`INSERT INTO test_runs(test_run_id,video_id,source_kind,spreadsheet_id,sheet_name,
+      row_number,test_type,start_date,status,options,troubles,last_seen_scan_id)
+    VALUES ('old-incomplete','','title','W','S',55,'title','2026-11-01','missing_data',
+        '{"A":"One","B":"Two"}','[{"code":"missing_video_id"}]','old-copy'),
+      ('new-complete','abcd1234567','title','W','S',55,'title','2026-11-01','running',
+        '{"A":"One","B":"Two"}','[]','new-copy')`;
+  const hidden = async () => (await shadowedSheetRuns(sql)).has("old-incomplete");
+  assert.equal(await hidden(),false);
+  await sql`UPDATE scan_runs SET status='ok' WHERE scan_id='new-copy'`;
+  assert.equal(await hidden(),true);
+  await sql`UPDATE test_runs SET start_date='2026-11-02' WHERE test_run_id='new-complete'`;
+  assert.equal(await hidden(),false);
+  await sql`UPDATE test_runs SET video_id='abcd1234567',options='{"A":"One"}',
+    troubles='[{"code":"missing_options"}]' WHERE test_run_id='old-incomplete'`;
+  assert.equal(await hidden(),true);
+  await sql`UPDATE test_runs SET options='{"A":"Different","B":"Two"}' WHERE test_run_id='new-complete'`;
+  assert.equal(await hidden(),false);
+  await sql`UPDATE test_runs SET options='{"A":"One","B":"Two"}',status='running' WHERE test_run_id='old-incomplete'`;
+  await sql`UPDATE test_runs SET video_id='',start_date='2026-11-01',status='missing_data',options='{"A":"One","B":"Two"}',
+    troubles='[{"code":"conflicting_video_ids"}]' WHERE test_run_id='new-complete'`;
+  assert.equal(await hidden(),true);
+  await sql`UPDATE test_runs SET finish_date='2026-11-12' WHERE test_run_id='old-incomplete'`;
+  assert.equal(await hidden(),false);
+  assert.equal((await sql`SELECT * FROM test_runs WHERE spreadsheet_id='W'`).length,2);
+});
+
+test("an old search-only Date Picker suggestion does not supply the card link or thumbnail",async()=>{
+  const item = {...event,videoId:"dLqYabkbM6U",notificationId:"aria:picker",
+    rawText:"A/B test performed well for all How to Add a Date Picker to Your Form: Results with very similar performance."};
+  const [created] = await repo.recordConnectorEvents({events:[item]});
+  const title = "How to Add a Birth Date Picker Widget to Your Form";
+  await sql`UPDATE test_runs SET current_youtube_title=${title},current_youtube_thumbnail_url='https://fixture/wrong'
+    WHERE test_run_id=${created.testRunId}`;
+  await sql`UPDATE finish_events SET payload=payload || ${JSON.stringify({youtubeResolution:{
+    source:"youtube_search",title,channelId:event.channelId}})}::jsonb WHERE event_id=${created.eventId}`;
+  const run = (await repo.listQueue()).find(r=>r.testRunId===created.testRunId);
+  assert.equal(run.queueStatus,"confirmed_finished");
+  assert.equal(run.uncertainVideo,true);
+  assert.deepEqual([run.videoId,run.studioUrl,run.currentYoutubeThumbnailUrl],["","",""]);
 });

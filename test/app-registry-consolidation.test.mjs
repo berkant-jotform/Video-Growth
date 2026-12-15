@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planAppManagedConsolidation } from "../lib/app-registry-consolidation.mjs";
+import { planAppManagedConsolidation, planStudioReplays } from "../lib/app-registry-consolidation.mjs";
+
+test("week to month rollover uses the reviewed sheet anchor without relying on inferred type", () => {
+  const common = {source:"studio_accessibility_label", channel_id:"UC-test", event_count:1,
+    raw_text:"A/B test performed well for all How to Share Your Inbox Data with Jotform AI Data Assistant: Results with very similar performance."};
+  const sheet = {...common, test_id:"original", test_run_id:"s", source_kind:"title", has_decision:true,
+    video_id:"0T4_HgNjLYY", test_type:"title", observed_at:"2026-12-04T07:00:25Z", notification_age:"2 weeks ago"};
+  const four = {...common, test_id:"weeks", test_run_id:"a", source_kind:"app_registry",
+    test_type:"unknown", observed_at:"2026-12-15T06:28:31Z", notification_age:"4 weeks ago"};
+  const month = {...four, test_id:"month", test_run_id:"b", observed_at:"2026-12-15T07:00:29Z", notification_age:"1 month ago"};
+  const plans = planStudioReplays([four,month,sheet]);
+  assert.deepEqual(plans.map(p=>p.target.test_run_id),["s","s"]);
+  for (const changes of [{video_id:"another"},{channel_id:"UC-other"},{explicit_type:"thumbnail"},
+    {notification_age:"1 day ago"},{notification_age:""},{has_decision:true},{event_count:2},
+    {raw_text:common.raw_text.replace("Inbox","Inbox and Form")}]) {
+    assert.deepEqual(planStudioReplays([sheet,{...four,...changes}]), []);
+  }
+});
 
 test("only consolidates registry records with the same event evidence", () => {
   const plans = planAppManagedConsolidation([

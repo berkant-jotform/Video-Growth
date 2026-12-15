@@ -2278,10 +2278,10 @@ select {
   outline-offset: -1px;
 }
 
-.thumbnail-visual-grid img {
+.card-visual.thumbnail-visual-grid img {
   display: block;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   width: 100%;
 }
 
@@ -2300,20 +2300,14 @@ select {
   width: 26px;
 }
 
-.thumbnail-extra {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  min-height: 26px;
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  color: var(--text);
-  font-size: 11px;
-  font-weight: 840;
+.thumbnail-visual-grid.count-3 {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.thumbnail-visual-grid.count-3 figure:last-child {
+  grid-column: 1 / -1;
+  justify-self: center;
+  width: 50%;
 }
 
 .card-visual.has-image {
@@ -6238,7 +6232,7 @@ select,
 .daily-command-title strong { font-size: 16px; }
 .command-channel-control { align-self: end; gap: 6px; }
 .command-channel-row { align-items: center; display: flex; gap: 8px; min-width: 0; }
-.command-channel-row > .scan-channel-chips { flex-wrap: nowrap; min-width: 0; }
+.command-channel-row > .scan-channel-chips { flex-wrap: wrap; min-width: 0; }
 .command-channel-row .scan-channel-chips button { min-height: 32px; padding: 0 10px; white-space: nowrap; }
 .command-type-control { align-self: end; min-width: 0; }
 .command-type-control .segmented { width: 100%; }

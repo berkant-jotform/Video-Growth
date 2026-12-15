@@ -2,9 +2,51 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import * as core from "../extension/reliability-core.js";
 
 const require = createRequire(import.meta.url);
 const playwright = process.env.PLAYWRIGHT_MODULE;
+
+test("popup uses worker-resolved editor IDs and cannot turn partial or uncertain Auto coverage green", async () => {
+  const watcherTabs = ["Jotform", "Apps", "Sign", "Podcast"].map((label, i) => ({
+    label, url: "https://studio.youtube.com/channel/UCabcdefghijk" + i
+  }));
+  const ids = watcherTabs.map(core.watcherId);
+  const scope = { channels: watcherTabs.map(t => t.label), testType: "all" };
+  const receipts = core.channelReceipts(ids.map((channelId, i) => ({
+    ok: true, diagnostics: { channelId, readMethod: i ? "unread" : "empty" }
+  })), { watcherTabs, scope, scanId: "scan" });
+  const lastScan = { scanId: "scan", status: "partial", receipts };
+  const control = { ok: true, configured: true, lastScan, primaryId: ids[0], openIds: ids };
+  const element = () => ({ style: { setProperty() {} }, dataset: {}, append() {}, replaceChildren() {}, setAttribute() {} });
+  const nodes = {};
+  const document = { getElementById: id => nodes[id] ??= element(), createElement: element, querySelectorAll: () => [] };
+  const chrome = {
+    storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+    runtime: { getManifest: () => ({}), sendMessage: async ({ type }) =>
+      type === "get-control-status" ? control : { ok: true, watcherTabs } }
+  };
+  const popup = readFileSync(new URL("../extension/popup.js", import.meta.url), "utf8");
+  const context = vm.createContext({ ...core, document, chrome });
+  await vm.runInContext(popup.replace(/^import [^;]+;/, ""), context);
+  assert.equal(nodes.ratio.textContent, "1/4");
+  assert.equal(nodes.healthTitle.textContent, "Partial coverage");
+  control.openIds = [ids[0]];
+  control.unresolvedEditors = 3;
+  await context.render();
+  assert.equal(nodes.ratio.textContent, "—");
+  assert.match(nodes.healthText.textContent, /editors/);
+  control.unresolvedEditors = 0;
+  await context.render();
+  assert.equal(nodes.healthTitle.textContent, "Partial coverage");
+  lastScan.status = "completed";
+  lastScan.receipts = receipts.slice(0, 1);
+  await context.render();
+  assert.equal(nodes.ratio.textContent, "1/1");
+  assert.equal(nodes.healthTitle.textContent, "Monitoring verified");
+});
 
 test("isolated popup and options workflows at Chrome sizes", { skip: !playwright && "Set PLAYWRIGHT_MODULE to the local Playwright package" }, async t => {
   const browser = await require(playwright).chromium.launch({
@@ -55,20 +97,28 @@ test("isolated popup and options workflows at Chrome sizes", { skip: !playwright
       storage: {
         local: { get: async () => local, set: async data => Object.assign(local, data) },
         sync: { get: async () => sync, set: async data => { window.calls.push("save"); Object.assign(sync, data); } },
-        onChanged: { addListener() {} }
+        onChanged: { addListener(fn) { window.notifyPopup = fn; } }
       },
-      tabs: { query: async () => watcherTabs.slice(0, mode === "partial" ? 3 : 4) },
       runtime: {
         getManifest: () => ({ version: "2.0.0" }),
         openOptionsPage: () => window.calls.push("settings"),
         sendMessage: async msg => {
           window.calls.push(msg.type);
-          if (msg.type === "get-control-status") return { ok: true, configured: mode !== "setup", lastScan: scan };
+          if (msg.type === "get-control-status") return { ok: true, configured: mode !== "setup", lastScan: scan,
+            openIds: watcherTabs.slice(0, mode === "personal" ? 1 : mode === "partial" ? 3 : 4)
+              .map(item => item.url.split("/").pop()),
+            primaryId: mode === "personal" ? "UCabcdefghijk0" : "" };
           if (msg.type === "get-connector-config") return {
             ok: true, watcherTabs: mode === "setup" ? [] : watcherTabs,
             channels: mode === "missing" ? ["Jotform", "Boards"] : []
           };
           if (msg.type === "send-heartbeat") return { ok: true };
+          if (msg.type === "scan-studio-tab" && mode === "full") {
+            window.notifyPopup({studioProgress:{newValue:{
+              channels:["UCabcdefghijk0","UCabcdefghijk1"],message:"Checking Jotform and AI Agents Podcast (1-2 of 4)"
+            }}}, "local");
+            return new Promise(resolve=>{window.finishCheck=()=>resolve(scan);});
+          }
           return scan;
         }
       }
@@ -86,13 +136,34 @@ test("isolated popup and options workflows at Chrome sizes", { skip: !playwright
     if (fit) assert.ok(metrics.height <= page.viewportSize().height);
     return metrics;
   }
-  for (const [mode, ratio] of [["full", "4/4"], ["partial", "1/4"], ["stale", "0/4"], ["setup", "—"], ["missing", "4/5"]]) {
+  for (const [mode, ratio] of [["full", "4/4"], ["partial", "1/4"], ["stale", "0/4"], ["setup", "—"], ["missing", "4/5"], ["personal","1/1"]]) {
     await page.goto("https://watcher.invalid/popup.html?" + mode);
     await page.waitForSelector("#smartStart:enabled");
     assert.equal(await page.textContent("#ratio"), ratio);
     if (mode==="full") assert.match(await page.locator(".channel small").first().innerText(),/No A\/B finishes found/);
     if (mode === "missing") assert.equal(await page.locator(".badge").last().textContent(), "Needs ID");
     t.diagnostic(mode + " " + JSON.stringify(await layout(true)));
+    if (mode === "personal") {
+      assert.equal(await page.textContent("#primaryTitle"),"Check now");
+      assert.deepEqual(await page.locator(".badge").allTextContents(),["Verified","On demand","On demand","On demand"]);
+      assert.equal(await page.locator(".channel button").count(),3);
+      await page.click("#smartStart");
+      assert.ok(await page.evaluate(()=>calls.includes("scan-studio-tab") && !calls.includes("open-watcher-tabs")));
+      await page.click("summary");
+      assert.ok(await page.isVisible("#openAll"));
+      await layout();
+      await page.click(".channel button");
+      assert.ok(await page.evaluate(()=>calls.includes("open-watcher-tabs")));
+    }
+    if (mode === "full") {
+      await page.click("#smartStart");
+      assert.match(await page.textContent("#healthText"),/1-2 of 4/);
+      assert.equal(await page.getByText("Checking",{exact:true}).count(),2);
+      await layout(true);
+      await page.evaluate(()=>window.finishCheck());
+      await page.waitForSelector("#smartStart:enabled");
+      assert.equal(await page.textContent("#healthTitle"),"All channels verified");
+    }
     if (mode === "partial") {
       assert.match(await page.locator(".channel small").nth(1).innerText(),/Check Studio account/);
       assert.match(await page.locator(".channel small").nth(2).innerText(),/Delivery pending/);

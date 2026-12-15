@@ -48,7 +48,7 @@ export async function verifyPackage({ zipPath, sourceDir }) {
   return { contents, manifest, sha256: crypto.createHash("sha256").update(await fs.readFile(zipPath)).digest("hex") };
 }
 
-export async function updateExtension({ target, zipPath = path.join(repo, "dist/youtube-ab-tests-connector.zip"), sourceDir = path.join(repo, "extension"), dryRun = false }) {
+export async function updateExtension({ target, zipPath = path.join(repo, "dist/youtube-ab-tests-connector.zip"), sourceDir = path.join(repo, "extension"), dryRun = false, primaryId }) {
   if (!target || !path.isAbsolute(target)) throw new Error("Supply the absolute Loaded from folder path shown by Chrome.");
   if ((await fs.lstat(target)).isSymbolicLink()) throw new Error("Use the actual folder, not a symlink.");
   target = await fs.realpath(target);
@@ -65,8 +65,19 @@ export async function updateExtension({ target, zipPath = path.join(repo, "dist/
   const addedPermissions = permissionFields.flatMap((field) => (verified.manifest[field] || []).filter((permission) => !(installed[field] || []).includes(permission)).map((permission) => `${field}: ${permission}`));
   if (addedPermissions.length) throw new Error(`Update requests new permissions; review these before continuing: ${addedPermissions.join(", ")}`);
   const currentFiles = await filesIn(target);
+  // Only the data-only installation default is personal. Never copy scripts
+  // from the old installation into the verified distribution.
+  if (verified.contents.has("monitoring.json")) {
+    if (primaryId === undefined && currentFiles.includes("monitoring.json")) {
+      primaryId = JSON.parse(await fs.readFile(path.join(target, "monitoring.json"), "utf8")).primaryId;
+    }
+    if (primaryId !== undefined && (typeof primaryId !== "string" || (primaryId && !/^UC[\w-]{22}$/.test(primaryId)))) {
+      throw new Error("Invalid primary YouTube channel ID.");
+    }
+    if (primaryId) verified.contents.set("monitoring.json", Buffer.from(JSON.stringify({ primaryId }) + "\n"));
+  } else if (primaryId) throw new Error("This package does not support a personal channel.");
   const unchanged = currentFiles.length === verified.contents.size && (await Promise.all(currentFiles.map(async (name) => verified.contents.has(name) && verified.contents.get(name).equals(await fs.readFile(path.join(target, name)))))).every(Boolean);
-  const result = { target, previousVersion: installed.version, version: verified.manifest.version, sha256: verified.sha256, dryRun, changed: !unchanged, backup: "" };
+  const result = { target, previousVersion: installed.version, version: verified.manifest.version, sha256: verified.sha256, primaryId, dryRun, changed: !unchanged, backup: "" };
   if (unchanged || dryRun) return result;
   if (target === await fs.realpath(sourceDir)) throw new Error("The source folder must already match the ZIP. Repackage it before updating.");
 
@@ -102,7 +113,10 @@ async function main() {
   try { previousBinding = JSON.parse(await fs.readFile(bindingFile, "utf8")); } catch {}
   let target = targetIndex >= 0 ? args[targetIndex + 1] : "";
   if (!target) target = previousBinding?.target || "";
-  const result = await updateExtension({ target, dryRun: args.includes("--dry-run") });
+  const primaryIndex = args.indexOf("--primary-channel");
+  if (primaryIndex >= 0 && !args[primaryIndex + 1]) throw new Error("Supply the primary channel ID.");
+  const result = await updateExtension({ target, dryRun: args.includes("--dry-run"),
+    primaryId: primaryIndex < 0 ? undefined : args[primaryIndex + 1] });
   if (!result.dryRun) {
     await fs.mkdir(path.dirname(bindingFile), { recursive: true });
     const backup = result.backup || (previousBinding?.target === result.target ? previousBinding.backup || "" : "");

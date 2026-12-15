@@ -26,7 +26,7 @@ function repository(sql) {
   const body = source.slice(source.indexOf("export async function listHistory("),
     source.indexOf("export async function listConnectorActiveRuns(")).replaceAll("export ", "");
   const bindings = {
-    crypto, sameReviewDecision, deriveQueueStatus, parseStudioNotification,
+    crypto, sameReviewDecision, deriveQueueStatus, parseStudioNotification, filterHistoryItems,
     ensureSchema: async () => {}, getSql: () => sql, toJson: JSON.stringify,
     fromJson: (item, fallback) => item ?? fallback,
     runRow: (row) => ({ testRunId: row.test_run_id, videoTitle: row.video_title,

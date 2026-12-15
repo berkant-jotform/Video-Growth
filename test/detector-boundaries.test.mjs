@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { reviewKey } from "../lib/review-session.mjs";
 
 const route = await readFile(new URL("../app/api/scan/progress/route.js", import.meta.url), "utf8");
 const detector = await readFile(new URL("../components/DetectorPage.jsx", import.meta.url), "utf8");
@@ -42,10 +43,11 @@ function actions(responses) {
   const calls = [];
   const context = {
     quickActionPending: { current: false },
+    reviewKey,
     crypto: { randomUUID: () => "unique-operation" },
     requiresRetestConfirmation: (run) => run.possibleRetest,
     actionLabel: (value) => value,
-    setQuickSaving() {}, setNotice() {}, setModalRun() {}, setModalInitialAction() {},
+    setQuickSaving() {}, setNotice(message) { context.notice = message; }, setModalRun() {}, setModalInitialAction() {},
     setError(message) { context.error = message; },
     undoAction: null,
     setUndoAction(value) {
@@ -92,6 +94,15 @@ test("one in-flight correction; Undo uses only its returned token", async () => 
   assert.equal(ctx.error, "");
   assert.deepEqual(ctx.calls[2], { url: "/api/actions/undo", actionId: "new", resolutionId: "", undoToken: "owned" });
   assert.equal(ctx.undoAction, null);
+});
+
+test("a quick correction checks for conflict on the replacement logical row", async () => {
+  const run = { testRunId: "old", testId: "logical", queueStatus: "action_conflict" };
+  const ctx = actions([Response.json({ ok: true, test: run, corrected: true, actionId: "new", undoToken: "token" })]);
+  ctx.refresh = async () => ({ ok: true, runs: [{ ...run, testRunId: "replacement" }] });
+  await ctx.quickComplete(run, "B");
+  assert.equal(ctx.error, "");
+  assert.match(ctx.notice, /still conflicts/);
 });
 
 test("a stale write refreshes the queue and shows the conflict instead of offering Undo", async () => {

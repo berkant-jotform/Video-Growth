@@ -2,6 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emailSubject, filterQueue } from "../lib/notification-rules.mjs";
 
+test("daily manual digests exclude historical checks without losing them from explicit history", () => {
+  const older = { queueStatus: "past_due_check", startDate: "2011-03-01" };
+  const recent = { queueStatus: "past_due_check", startDate: new Date(Date.now() - 20 * 86400000).toISOString() };
+  const queue = [older, recent];
+  assert.deepEqual(filterQueue(queue, { statuses: ["past_due_check"] }), [recent]);
+  assert.deepEqual(filterQueue(queue, { statuses: ["historical_manual"] }), [older]);
+  assert.deepEqual(filterQueue(queue), queue);
+  assert.match(emailSubject({ historicalManual: 192 }), /192 historical checks/);
+});
+
 test("notification rules filter by channel, test type, and status", () => {
   const queue = [
     {

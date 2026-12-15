@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Activity, ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Clock3, Inbox, Radio, ScanEye } from "lucide-react";
+import { Activity, ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Clock3, History, Inbox, Radio, ScanEye } from "lucide-react";
 import { canonicalChannelName } from "@/lib/channels.mjs";
 import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
+import { HISTORICAL_MANUAL_DAYS } from "@/lib/manual-checks.mjs";
+import { reviewHref } from "@/lib/review-session.mjs";
 
 function Count({value}) {
   const last = useRef(0);
@@ -28,24 +30,27 @@ function Count({value}) {
   return <strong ref={span} aria-hidden="true">{value}</strong>;
 }
 
-export function ReviewMetrics({channel, runs, selected, select, loading}) {
+export function ReviewMetrics({channel, testType, runs, today, matchesView, selected, select, loading}) {
   const metrics = [
-    ["actionable", "Ready to review", CheckCircle2, "green", r => ["confirmed_finished","action_conflict"].includes(r.queueStatus)],
-    ["studio_inbox", "Studio only", Inbox, "blue", r => r.unregistered || ["studio_signal","app_registry"].includes(r.sourceKind)],
-    ["observed", "Observed changes", ScanEye, "muted", r => r.queueStatus === "applied_change_observed"],
-    ["past_due_check", "Manual checks", Clock3, "amber", r => r.queueStatus === "past_due_check"],
-    ["monitoring", "Monitoring", Radio, "muted", r => ["watching","uncovered"].includes(r.queueStatus)]
+    ["actionable", "Ready to review", CheckCircle2, "green"],
+    ["studio_inbox", "Studio only", Inbox, "blue"],
+    ["observed", "Observed changes", ScanEye, "muted"],
+    ["past_due_check", "Manual checks", Clock3, "amber"],
+    ["monitoring", "Monitoring", Radio, "muted"],
+    ["historical_manual", `Manual ${HISTORICAL_MANUAL_DAYS}d+`, History, "muted",
+      `Historical manual checks started at least ${HISTORICAL_MANUAL_DAYS} days ago (Istanbul)`]
   ];
-  const counts = metrics.map(([, , , , include]) => runs.filter(include).length);
+  const counts = Object.fromEntries(metrics.map(([id]) => [id, runs.filter(run => matchesView(run, id, today)).length]));
   return <div className="pulse-metrics" aria-label="Queue views">
-    {metrics.map(([id, name, Icon, tone], i) => (
-      <button key={id} aria-pressed={selected === id} style={{"--tone":"var(--"+tone+")"}}
-        disabled={loading} aria-label={name + ": " + counts[i]} onClick={() => select(id)}>
+    {metrics.map(([id, name, Icon, tone, title]) => (
+      <button key={id} title={title} aria-pressed={selected === id}
+        style={{"--tone":"var(--"+tone+")", paddingBlock:8, gap:"4px 8px", minHeight:44}}
+        disabled={loading} aria-label={name + ": " + counts[id]} onClick={() => select(id)}>
         <span><Icon size={16} />{name}</span>
-        {loading ? <span className="count-wait"/> : <Count value={counts[i]} />}
+        {loading ? <span className="count-wait"/> : <Count value={counts[id]} />}
       </button>
     ))}
-    <a href={`/review?channel=${encodeURIComponent(channel || "all")}`} className="pulse-review">Review session <ArrowRight size={16} /></a>
+    <a href={reviewHref(channel, testType)} className="pulse-review">Review session{loading ? "" : " (" + counts.actionable + ")"} <ArrowRight size={16} /></a>
   </div>;
 }
 

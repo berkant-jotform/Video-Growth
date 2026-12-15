@@ -1,4 +1,4 @@
-export const EXTENSION_VERSION = "2.1.1";
+export const EXTENSION_VERSION = "2.1.4";
 export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({
@@ -164,6 +164,36 @@ export function expectedChannel(channel, targets = []) {
   return ids.size === 1 ? [...ids][0] : "";
 }
 
+// Labels can change. Do not silently transfer a primary to a replacement ID,
+// or treat an empty selection as permission to scan every configured channel.
+export function monitoringScope(primaryId, targets, openIds, unresolvedEditors = 0) {
+  const open = new Set(openIds.filter(Boolean));
+  const byId = new Map();
+  const ambiguous = new Set();
+  for (const target of targets) {
+    const id = watcherId(target);
+    const label = target.label || target.channel;
+    if (!id || !label || studioChannelId(target.url) !== id || expectedChannel(label, targets) !== id ||
+        (byId.has(id) && channelKey(byId.get(id)) !== channelKey(label))) {
+      for (const candidate of [target.channelId, studioChannelId(target.url)]) {
+        if (candidate) ambiguous.add(candidate);
+      }
+      continue;
+    }
+    if (!byId.has(id)) byId.set(id, label);
+  }
+  for (const id of ambiguous) byId.delete(id);
+  const primary = byId.get(primaryId);
+  const ids = [...byId.keys()].filter(id => !primaryId || id === primaryId || open.has(id));
+  if (primary) ids.sort((a,b) => Number(b === primaryId) - Number(a === primaryId));
+  const missingPrimary = Boolean(primaryId && !primary);
+  const scopeError = !primaryId ? "" : missingPrimary ? "Primary channel missing or ambiguous. Check Extension settings." :
+    [...ambiguous].some(id => open.has(id)) ? "An open Studio channel has ambiguous watcher settings." :
+    unresolvedEditors ? "Cannot identify all open Studio editors. Wake or close them and check again." : "";
+  return { primaryId, missingPrimary, scopeError, ids,
+    channels: ids.map(id => byId.get(id)), openIds: ids.filter(id => open.has(id)) };
+}
+
 // Independent evidence, never input to event counts or receipt verification.
 export function scanWitnesses(tabs, { scope, watcherTabs }) {
   if (scope?.testType !== "all") return [];
@@ -201,9 +231,10 @@ export function scanWitnesses(tabs, { scope, watcherTabs }) {
   });
 }
 
-export function passiveHealth(previous, receipts) {
+export function passiveHealth(previous, receipts, incompleteScope = false) {
   const failures = [...new Set(receipts.filter(row => !row.committed)
     .map(row => row.expectedChannelId || "label:" + row.channel))];
+  if (incompleteScope) failures.push("scope");
   const recovered = receipts.length > 0 && failures.length === 0;
   const warning = !recovered && (previous?.warning === true ||
     failures.some(key => previous?.failures?.includes(key)));
@@ -231,7 +262,8 @@ export function channelReceipts(tabs, { scanId, jobId = "", scope, watcherTabs, 
     const failure = verified.find(tab => tab.ok === false && !tab.deferred && tab.candidates);
     const unaccounted = verified.some(tab => tab.candidates > 0 &&
       tab.candidates !== (tab.accepted || 0) + (tab.duplicate || 0) + (tab.ignored || 0) + (tab.deferred || 0));
-    const committed = Boolean(read && !deferred && !failure && !unaccounted && !verified.some(tab => tab.diagnostics?.truncated));
+    const truncated = verified.some(tab => tab.diagnostics?.truncated);
+    const committed = Boolean(read && !deferred && !failure && !unaccounted && !truncated);
     const status = committed ? "checked" : !expectedChannelId ? "error" : !related.length ? "missing" :
       !verified.length || failure || (!read && evidence?.ok === false) ? "error" : "partial";
     const error = committed ? "" : !expectedChannelId ? "Missing or ambiguous configured channel ID." :
@@ -240,7 +272,7 @@ export function channelReceipts(tabs, { scanId, jobId = "", scope, watcherTabs, 
     return {
       scanId, jobId, channel, channelId: observedChannelId, observedChannelId, expectedChannelId, scope,
       checkedAt: evidence?.diagnostics?.checkedAt || new Date().toISOString(),
-      readMethod: read?.diagnostics.readMethod || "unread", readVerified: Boolean(read), committed, status,
+      readMethod: read?.diagnostics.readMethod || "unread", readVerified: Boolean(read && !truncated), truncated, committed, status,
       tabs: related.length, successfulTabs: read ? 1 : 0, candidates: total("candidates"), received: total("received"),
       accepted: total("accepted"), duplicate: total("duplicate"), deferred, ignored: total("ignored"), error
     };

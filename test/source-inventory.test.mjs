@@ -26,6 +26,7 @@ const { sql } = await import(db);
 const { syncSourceInventory, reconcileMissingRuns, previewKey, saveThumbnailPreviews, summarizeQueue,
   verifiedThumbnailMap } = await import("../lib/repository.js");
 const { compareScanThumbnails } = await import("../lib/scanner.js");
+const { compareThumbnailOptions } = await import("../lib/thumbnail-match.js");
 const { planThumbnailSnapshot } = await import("../lib/uploads.js");
 hooks.deregister();
 
@@ -100,8 +101,30 @@ test("scan summary counts a new confirmation, not the same test moving to a new 
   assert.equal(summarizeQueue(current, current).newlyFinished, 0);
 });
 
+test("an incomplete set or visually tied thumbnails cannot suggest a changed option", async () => {
+  const record = {testType:"thumbnail",currentYoutubeThumbnailUrl:"https://fixture/live",thumbnailPreviews:{B:"https://fixture/b"}};
+  const original = globalThis.fetch;
+  const sharp = (await import("sharp")).default;
+  const image = await sharp({create:{width:90,height:60,channels:3,background:"blue"}}).png().toBuffer();
+  let reads = 0;
+  globalThis.fetch = async () => {
+    reads++;
+    return new Response(image,{headers:{"content-type":"image/png"}});
+  };
+  try {
+    assert.equal(await compareThumbnailOptions(record,{}),null);
+    record.thumbnailPreviews.A = "https://fixture/a";
+    assert.equal(await compareThumbnailOptions({...record, watchTimeShare:{C:0}},{}),null);
+    assert.equal(reads,0);
+    assert.equal(await compareThumbnailOptions(record,{}),null);
+    assert.equal(reads,3);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("thumbnail counts distinguish missing previews, comparison failures, nonmatches and matches", async () => {
-  const ready = { testType: "thumbnail", currentYoutubeThumbnailUrl: "current", thumbnailPreviews: { B: "b" } };
+  const ready = { testType: "thumbnail", currentYoutubeThumbnailUrl: "current", thumbnailPreviews: { A: "a", B: "b" } };
   const rows = [...Array(10).fill(ready), { ...ready, thumbnailPreviews: {} },
     { ...ready, status: "sheet_marked_done" }, { testType: "title" }];
   const counts = await compareScanThumbnails(rows, {}, async (batch) =>
@@ -154,10 +177,15 @@ test("requested refresh rejects old images even on failure, without blocking ano
     assert.equal(verifiedThumbnailMap([target], [asset], { refreshWorkbook: "book", uploadId }).size, 0);
   }
   assert.equal(verifiedThumbnailMap([target], [asset], { refreshWorkbook: "other" }).size, 1);
+  const automaticSnapshots = new Map();
+  verifiedThumbnailMap([target], [asset], { automaticSnapshots });
+  assert.equal(automaticSnapshots.size, 0);
+  verifiedThumbnailMap([target], [{...asset,upload_id:"scan-old"}], { automaticSnapshots });
+  assert.equal(automaticSnapshots.has(previewKey(target,"")), true);
 });
 
 test("thumbnail comparisons stop at a checkpoint, before another batch", async () => {
-  const records = Array(12).fill({ testType: "thumbnail", currentYoutubeThumbnailUrl: "current", thumbnailPreviews: { B: "b" } });
+  const records = Array(12).fill({ testType: "thumbnail", currentYoutubeThumbnailUrl: "current", thumbnailPreviews: { A: "a", B: "b" } });
   let calls = 0;
   await assert.rejects(compareScanThumbnails(records, {}, async () => {
     calls++;

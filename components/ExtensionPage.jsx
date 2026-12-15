@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
 import { BellRing, CheckCircle2, ChevronDown, Clipboard, Download, ExternalLink, KeyRound, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
+import useBrowserMonitoring from "./useBrowserMonitoring";
 import {
   DEFAULT_EXTENSION_RUNTIME_CONFIG,
   defaultExtensionRuntimeConfigJson,
@@ -27,6 +28,7 @@ export default function ExtensionPage({ session }) {
   const [generatedToken, setGeneratedToken] = useState(null);
   const [scanJobs, setScanJobs] = useState([]);
   const [bridge, setBridge] = useState({ status: "checking", version: "" });
+  const [monitoring, readMonitoring] = useBrowserMonitoring(versionAtLeast(bridge.version, "2.1.3"));
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -124,6 +126,20 @@ export default function ExtensionPage({ session }) {
     }
   }
 
+  async function changeMonitoring(primaryId) {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await readMonitoring(primaryId);
+      setMessage("Monitoring preference saved for this Chrome profile only.");
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function connectThisBrowser() {
     const label = deviceLabel.trim();
     if (!label) {
@@ -163,12 +179,18 @@ export default function ExtensionPage({ session }) {
     setMessage("");
     setError("");
     try {
-      const selectedChannels = parseChannelNames(channels);
-      const targetConnectorId = selectConnectorTarget(connectorStatus, selectedChannels);
+      const current = versionAtLeast(bridge.version, "2.1.3") ? await readMonitoring() : null;
+      if (current?.scopeError) throw new Error(current.scopeError);
+      const personal = current?.primaryId ? current : null;
+      if (personal && (!personal.channels.length || personal.missingPrimary)) {
+        throw new Error("Choose a current primary channel for this browser first.");
+      }
+      const selectedChannels = personal?.channels || parseChannelNames(channels);
+      const targetConnectorId = personal?.connectorId || selectConnectorTarget(connectorStatus, selectedChannels);
       const response = await fetch("/api/connector/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channels: selectedChannels, testType: "all", mode: "notifications", targetConnectorId })
+        body: JSON.stringify({ channels: selectedChannels, testType: "all", mode: personal ? "monitoring" : "notifications", targetConnectorId })
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not queue browser check.");
@@ -303,8 +325,11 @@ export default function ExtensionPage({ session }) {
   const appUrl = typeof window === "undefined" ? "https://video-growth.vercel.app" : window.location.origin;
   const connectorStatus = config?.connectorStatus || [];
   const activeStatus = connectorStatus.find((item) => item.active) || connectorStatus[0] || null;
-  const watchers = config?.resolvedWatcherTabs || [];
-  const receipts = coverageReceipts(connectorStatus);
+  const availableWatchers = config?.resolvedWatcherTabs || [];
+  const personalScope = monitoring?.primaryId;
+  const watcherId = watcher => watcher.channelId || watcher.url?.match(/channel\/([^/?#]+)/)?.[1];
+  const watchers = personalScope ? availableWatchers.filter(w => monitoring.ids.includes(watcherId(w))) : availableWatchers;
+  const receipts = coverageReceipts(personalScope ? connectorStatus.filter(s=>s.connectorId === monitoring.connectorId) : connectorStatus);
   const verified = watchers.filter(w => {
     const id = w.channelId || w.url?.match(/channel\/([^/?#]+)/)?.[1];
     return id && channelProof(receipts, w.label, id)?.committed;
@@ -438,6 +463,15 @@ export default function ExtensionPage({ session }) {
             </span>
           </div>
           <div className="extension-control-actions">
+            {monitoring && <label className="setting-field">
+              <span>Primary channel in this browser</span>
+              <select value={monitoring.primaryId} disabled={busy} onChange={event => changeMonitoring(event.target.value)}>
+                <option value="">Always monitor all channels</option>
+                {monitoring.missingPrimary && <option disabled value={monitoring.primaryId}>Channel removed. Choose another</option>}
+                {availableWatchers.filter(w => watcherId(w)).map(w =>
+                  <option key={watcherId(w)} value={watcherId(w)}>{w.label}</option>)}
+              </select>
+            </label>}
             <label className="setting-field">
               <span>Browser name</span>
               <input value={deviceLabel} onChange={(event) => setDeviceLabel(event.target.value)} placeholder="BG work Chrome" />
@@ -449,6 +483,10 @@ export default function ExtensionPage({ session }) {
               <BellRing size={16} /> Check watched channels
             </button>
           </div>
+          {personalScope && <p className={monitoring.scopeError || monitoring.missingPrimary ? "form-error" : "muted"}>
+            {monitoring.scopeError || (monitoring.missingPrimary ? "Your primary channel is no longer configured." :
+              "Other channels are monitored only while their Studio tabs are open.")}
+          </p>}
           <div className="extension-job-list">
             {scanJobs.length ? scanJobs.slice(0, 4).map((job) => <ExtensionJob key={job.jobId} job={job} onCancel={job.requestedBy === session?.actorName ? cancelConnectionCheck : null} />) : <p className="muted">No browser checks requested yet.</p>}
           </div>

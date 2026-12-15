@@ -53,6 +53,21 @@ test("updater refuses source mismatches and unrelated target folders before writ
   await assert.rejects(updateExtension(setup), /not the YouTube/);
 });
 
+test("personal channel survives in-place updates without modifying the shared package",async t=>{
+  const setup=await fixture(t);
+  const defaults='{"primaryId":""}\n';
+  const zip=await JSZip.loadAsync(await fs.readFile(setup.zipPath));
+  zip.file("monitoring.json",defaults);
+  await fs.writeFile(setup.zipPath,await zip.generateAsync({type:"nodebuffer"}));
+  await fs.writeFile(path.join(setup.sourceDir,"monitoring.json"),defaults);
+  const primaryId="UC1234567890123456789012";
+  await assert.rejects(updateExtension({...setup,primaryId:"Apps"}),/Invalid primary/);
+  await updateExtension({...setup,primaryId});
+  assert.equal((await updateExtension(setup)).changed,false);
+  assert.equal(JSON.parse(await fs.readFile(path.join(setup.target,"monitoring.json"))).primaryId,primaryId);
+  assert.equal((await verifyPackage(setup)).contents.get("monitoring.json").toString(),defaults);
+});
+
 test("updater refuses newly requested permissions before changing files", async (t) => {
   const setup = await fixture(t);
   await fs.writeFile(path.join(setup.target, "manifest.json"), JSON.stringify({ name: "YouTube A/B Tests Connector", manifest_version: 3, version: "0.3.4", permissions: [] }));

@@ -102,6 +102,8 @@ summary small { font-weight: 400; font-size: 11px; text-align: right; }
 summary svg { color: var(--muted); transition: transform .18s; }
 details[open] summary svg:last-child { transform: rotate(180deg); }
 .tools { padding: 0 0 15px; animation: reveal .18s ease-out; }
+#openAll[hidden] { display: none; }
+#openAll { width: 100%; margin-bottom: 7px; }
 .tools .actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; font-size: 12px; }
 dl { margin: 13px 0; }
 dl div { display: flex; gap: 12px; justify-content: space-between; padding: 4px 0; }

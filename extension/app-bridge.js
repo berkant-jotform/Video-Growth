@@ -41,6 +41,10 @@
           version: chrome.runtime.getManifest().version,
           bridgeReady: true
         };
+      } else if (["get-monitoring", "set-monitoring"].includes(message.type)) {
+        response = await chrome.runtime.sendMessage({
+          type: message.type, primaryId: message.payload?.primaryId
+        });
       } else if (message.type === "pair-extension") {
         response = await chrome.runtime.sendMessage({
           type: "pair-extension",

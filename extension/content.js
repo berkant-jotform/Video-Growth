@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.1.1";
+globalThis.__youtubeAbTestsConnectorVersion = "2.1.4";
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
   minTextLength: MIN_TEXT_LENGTH,
@@ -104,7 +104,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type !== "scrape-studio-notifications") return false;
   const config = normalizeRuntimeConfig(message.runtimeConfig);
-  scrapeStudioNotifications(config, message.collectWitness === true)
+  scrapeStudioNotifications(config, message.collectWitness === true, message.freshChannelId)
     .then(({ events, diagnostics }) => sendResponse({ ok: true, events, candidates: events.length,
       diagnostics: { ...diagnostics, runtimeConfigVersion: config.version || "" } }))
     .catch(error => sendResponse({ ok: false, error: error.message,
@@ -134,22 +134,30 @@ function rowSelector(config) {
     /^ytcp-(?:inbox|notification)[\w-]*-(?:item|row)$/.test(s)).map(s => INBOX + " " + s)].join(",");
 }
 
-function inboxBlocked(panel) {
+function inboxBlocked(panel, allowClosed = false) {
   const category = panel.closest("ytcp-inbox")?.querySelector('[aria-checked=true]') ||
     panel.querySelector('[aria-checked=true]');
-  return Boolean(panel.closest("[aria-hidden=true],[aria-busy=true]") ||
+  return Boolean((!allowClosed && panel.closest("[aria-hidden=true]")) || panel.closest("[aria-busy=true]") ||
     panel.querySelector("[aria-busy=true],[role=progressbar]") ||
     (category && category.id !== "chip-0" && !/^(all|tümü)$/i.test(category.innerText?.trim() || "")));
 }
 
-function notificationRows(config) {
+function hasInboxLinkLabel(row) {
+  if (!row.matches("ytcp-inbox-item") || !row.closest(INBOX)) return false;
+  const link = row.querySelector("a[aria-label]");
+  return link && isVisible(link) && !link.closest("[aria-hidden=true],[aria-busy=true],[contenteditable=true]") &&
+    link.getAttribute("aria-label").trim();
+}
+
+function notificationRows(config, root = document) {
   const selector = rowSelector(config);
-  return queryAllDeep(selector)
+  return queryAllDeep(selector, root)
     .filter(element => isVisible(element) && !element.closest("[aria-hidden=true],[aria-busy=true]") &&
       (!element.matches("ytcp-inbox-item") || element.closest(INBOX)) &&
       element.getAttribute("aria-busy") !== "true" && element.getAttribute("role") !== "progressbar" &&
       !element.querySelector?.(selector) &&
-      collapseText(element.innerText || element.textContent || element.getAttribute("aria-label")));
+      (collapseText(element.innerText || element.textContent || element.getAttribute("aria-label")) ||
+        (config.accessibleLabelsEnabled && hasInboxLinkLabel(element))));
 }
 
 function accessibleLabels(config) {
@@ -158,19 +166,19 @@ function accessibleLabels(config) {
   return queryAllDeep("[aria-label]").filter(element => {
     const label = (element.getAttribute("aria-label") || "").trim();
     if (!/^(?:new notification[.:]?\s*)?(?:title |thumbnail )?a\/b test (?:won|performed well for all|inconclusive)\b/i.test(label)) return false;
-    if (element.closest("input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox")) return false;
+    if (element.closest("input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox,[aria-hidden=true],[aria-busy=true]")) return false;
     if (element.closest("ytcp-inbox-item") && (!element.closest(INBOX) || !isVisible(element))) return false;
     return Boolean(element.closest(selector) || /^new notification[.:]/i.test(label) ||
       element.closest("ytcp-notifications-dialog,ytcp-notification-menu"));
   });
 }
 
-function collectNotificationEvents(config) {
+function collectNotificationEvents(config, inboxLabels = null) {
   const channel = detectChannelName();
   const channelId = detectChannelId();
   const selector = rowSelector(config);
-  const rows = notificationRows(config);
-  const labels = accessibleLabels(config);
+  const rows = inboxLabels ? [] : notificationRows(config);
+  const labels = inboxLabels || accessibleLabels(config);
   const events = [];
   let incomplete = false;
   for (const [index, element] of [...rows, ...labels].entries()) {
@@ -297,7 +305,8 @@ function sampleBellSurfaces(witness, config) {
       if ((!shadowChild && !aria && !empty) || !isVisible(node) || node.closest(excluded)) continue;
       if (empty) witness.readable = true;
       if (shadowChild) readVisibleText(node.innerText);
-      sampleBellText(witness, aria);
+      if (aria && node.matches("a") && node.closest("ytcp-inbox-item") && node.closest(INBOX)) readVisibleText(aria);
+      else sampleBellText(witness, aria);
     }
   }
   // Some Studio layouts expose only a marked notification label.
@@ -309,17 +318,50 @@ function sampleBellSurfaces(witness, config) {
   if (witness.items.length) witness.readable = true;
 }
 
-async function scrapeStudioNotifications(config, collectWitness = true) {
+// In an inactive tab Studio can populate the inbox without painting the
+// dialog. Never certify a list left in the DOM from an earlier check.
+function backgroundInbox(config, channelId) {
+  if (!config.accessibleLabelsEnabled || !location.href.startsWith("https://studio.youtube.com/channel/" + channelId)) return null;
+  const panels = queryAllDeep(INBOX);
+  if (panels.length !== 1) return null;
+  const panel = panels[0];
+  if (isVisible(panel) && !panel.closest("[aria-hidden=true]")) return null;
+  const dialog = panel.closest("tp-yt-paper-dialog,ytcp-inbox");
+  if (!dialog || inboxBlocked(panel, true)) return null;
+  const items = [...panel.querySelectorAll("ytcp-inbox-item")];
+  if (!items.length) return null;
+  const links = [];
+  for (const item of items) {
+    const anchors = item.querySelectorAll("a[aria-label]");
+    if (anchors.length !== 1 || !anchors[0].getAttribute("aria-label").trim() ||
+        item.closest("[contenteditable=true],input,textarea") ||
+        ["data-channel-id","channel-id"].some(key => item.hasAttribute(key) && item.getAttribute(key) !== channelId)) return null;
+    links.push(anchors[0]);
+  }
+  return links;
+}
+
+async function scrapeStudioNotifications(config, collectWitness = true, freshChannelId = "") {
   const url = location.href;
+  // Leave headroom for the worker's boundedTabCall, including menu retries.
+  const scrollDeadline = Date.now() + 8000 + config.waitAfterOpenMs + config.waitForRowsMs +
+    config.scrollRounds * config.scrollDelayMs;
   const channelId = detectChannelId();
   if (!channelId) throw new Error("No verified channel ID.");
+  // Only the worker that just created this inactive dashboard can vouch
+  // for preloaded rows. On a reused page require a newly populated inbox.
+  const newDashboard = freshChannelId === channelId && performance.now() < 60000 &&
+    url.replace(/\/$/, "") === "https://studio.youtube.com/channel/" + channelId;
+  const hadInbox = queryAllDeep("ytcp-inbox-content ytcp-inbox-item").length > 0;
+  const canReadBackground = newDashboard || !hadInbox;
+  const readBackground = () => canReadBackground && backgroundInbox(config, channelId);
   const events = [];
   const witness = { readable: false, truncated: false, items: [] };
   let rows = 0;
   let labels = 0;
   let incomplete = false;
   function collect() {
-    if (queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel))) return;
+    if (queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel))) return false;
     try {
       if (collectWitness) sampleBellSurfaces(witness, config);
     } catch {
@@ -331,9 +373,10 @@ async function scrapeStudioNotifications(config, collectWitness = true) {
     events.push(...capture.events);
     rows = Math.max(rows, capture.rows);
     labels = Math.max(labels, capture.labels);
+    return true;
   }
   collect();
-  const opened = await openNotificationMenu(config);
+  const opened = await openNotificationMenu(config, readBackground, newDashboard);
   if (!opened && lastNotificationOpenResult?.attempts) collect();
   if (opened) {
     await delay(config.waitAfterOpenMs);
@@ -343,31 +386,38 @@ async function scrapeStudioNotifications(config, collectWitness = true) {
       await delay(400);
       collect();
     }
-    const positions = new Map();
-    try {
-      for (let round = 0; round < config.scrollRounds; round++) {
-        if (!await scrollNotificationSurfaces(round, config, positions)) break;
-        await delay(config.scrollDelayMs);
-        collect();
-      }
-    } finally {
-      for (const [panel,{initial,last}] of positions) {
-        if (panel.isConnected && panel.scrollTop === last) panel.scrollTop = initial;
+    if (!notificationSurfaceVisible(config) || !await scrollNotificationSurfaces(config, collect, scrollDeadline, url)) {
+      incomplete = true;
+      witness.truncated = true;
+    }
+  }
+  let backgroundRows = 0;
+  if (!rows && !events.length && (newDashboard || lastNotificationOpenResult?.attempts)) {
+    const links = readBackground();
+    if (links) {
+      const capture = collectNotificationEvents(config, links);
+      incomplete ||= capture.incomplete;
+      events.push(...capture.events);
+      backgroundRows = links.length;
+      labels = Math.max(labels, backgroundRows);
+      if (collectWitness) {
+        witness.readable = true;
+        for (const link of links) sampleBellText(witness, link.getAttribute("aria-label"));
       }
     }
   }
   if (url !== location.href || channelId !== detectChannelId() || events.some(event => event.channelId !== channelId)) {
     throw new Error("Channel changed during capture.");
   }
-  const blocked = queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel));
-  const readMethod = blocked ? "unread" : rows ? "rows" : events.length ? "accessibility" : verifiedEmpty() ? "empty" : "unread";
+  const blocked = !backgroundRows && queryAllDeep(INBOX).some(panel=>isVisible(panel) && inboxBlocked(panel));
+  const readMethod = blocked ? "unread" : rows ? "rows" : events.length || backgroundRows ? "accessibility" : verifiedEmpty() ? "empty" : "unread";
   if (blocked) witness.truncated = true;
   const combined = compactEvents([...events, ...collectStudioPageStatusEvents(detectChannelName())]);
   return {
     events: combined,
     diagnostics: {
       url, channel: detectChannelName(), channelId, menuOpened: opened, readMethod,
-      notificationButtonFound: Boolean(lastNotificationOpenResult?.foundButton),
+      backgroundRows, newDashboard, notificationButtonFound: Boolean(lastNotificationOpenResult?.foundButton),
       visibleNotificationContainers: rows, accessibleNotificationCount: labels,
       notificationOpenResult: lastNotificationOpenResult, checkedAt: new Date().toISOString(),
       truncated: incomplete, witness, eventCount: combined.length, pageIdentity: detectPageIdentity()
@@ -600,9 +650,16 @@ function findStudioVideoUrl(element) {
   return videos.size === 1 ? videos.values().next().value : "";
 }
 
-async function openNotificationMenu(runtimeConfig = DEFAULT_RUNTIME_CONFIG) {
+async function openNotificationMenu(runtimeConfig = DEFAULT_RUNTIME_CONFIG, readBackground = () => null, newDashboard = false) {
   const config = normalizeRuntimeConfig(runtimeConfig);
-  const button = findNotificationButton(config);
+  let button = findNotificationButton(config);
+  if (newDashboard && !button && !readBackground()) {
+    const deadline = Date.now() + config.waitForRowsMs;
+    while (!button && !readBackground() && Date.now() < deadline) {
+      await delay(300);
+      button = findNotificationButton(config);
+    }
+  }
   lastNotificationOpenResult = {
     foundButton: Boolean(button),
     buttonLabel: button ? notificationButtonLabel(button) : "",
@@ -614,16 +671,24 @@ async function openNotificationMenu(runtimeConfig = DEFAULT_RUNTIME_CONFIG) {
     lastNotificationOpenResult.opened = true;
     return true;
   }
-  if (!button) return false;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  if (!button || readBackground()) return false;
+  const started = Date.now();
+  const wait = newDashboard ? Math.max(config.waitForRowsMs, 5000) :
+    document.hidden ? Math.min(config.waitForRowsMs, 2000) : config.waitForRowsMs;
+  for (let attempt = 0; Date.now() - started < wait; attempt += 1) {
     lastNotificationOpenResult.attempts = attempt + 1;
     const expanded = button.getAttribute("aria-expanded") === "true";
     if (!expanded && attempt === 0) clickLikeUser(button);
-    await delay(500 + attempt * 300);
+    await delay(400);
     lastNotificationOpenResult.surfaceVisible = notificationSurfaceVisible(config);
     if (lastNotificationOpenResult.surfaceVisible) {
       lastNotificationOpenResult.opened = true;
       return true;
+    }
+    if (readBackground()) {
+      // Let Studio finish hydrating a batch before taking the snapshot.
+      await delay(350);
+      if (readBackground()) return false;
     }
   }
   lastNotificationOpenResult.surfaceVisible = notificationSurfaceVisible(config);
@@ -679,46 +744,133 @@ function stableTextId(value) {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-async function scrollNotificationSurfaces(round = 0, runtimeConfig = DEFAULT_RUNTIME_CONFIG, positions = new Map()) {
+function notificationScrollers(config) {
   const surfaces = queryAllDeep(
-    selectorList(runtimeConfig.notificationSurfaceSelectors, NOTIFICATION_SURFACE_SELECTORS).join(",")
-  ).filter(isVisible);
+    selectorList(config.notificationSurfaceSelectors, NOTIFICATION_SURFACE_SELECTORS).join(",")
+  ).filter(panel => isVisible(panel) && !panel.closest("[aria-hidden=true]"));
   const containers = new Set();
+  function add(candidate) {
+    if (!candidate || candidate === document.body || candidate === document.documentElement ||
+        !candidate.clientHeight || candidate.scrollHeight <= candidate.clientHeight + 1 ||
+        window.getComputedStyle(candidate).overflowY === "visible" || !isVisible(candidate)) return;
+    containers.add(candidate);
+  }
   for (const surface of surfaces) {
-    // Studio puts the scroll viewport *inside* the inbox, above each group
-    // of items. Never scroll the dashboard behind the notification dialog.
-    const candidates = [];
-    if (surface.matches?.(INBOX)) {
-      if (inboxBlocked(surface)) continue;
-      const first = surface.querySelector(rowSelector(runtimeConfig));
-      for (let ancestor = first?.parentElement; ancestor; ancestor = ancestor.parentElement) {
-        candidates.push(ancestor);
-        if (ancestor === surface) break;
+    // Look inside the dialog, never at the dashboard behind it. A virtual
+    // list may temporarily have no row while the next window is loading.
+    if (surface.matches("tp-yt-iron-dropdown") && !surface.querySelector(INBOX + "," + ROW_SELECTOR)) continue;
+    add(surface);
+    if (surface.matches("ytd-notification-renderer")) {
+      add(surface.parentElement);
+      add(surface.parentElement?.parentElement);
+    } else if (surface.matches(NOTIFICATION_SURFACE_SELECTORS.join(","))) {
+      for (const child of queryAllDeep("*", surface)) {
+        if (child !== surface && !child.closest(ROW_SELECTOR)) add(child);
       }
-    } else {
-      candidates.push(surface, surface.parentElement, surface.parentElement?.parentElement);
-    }
-    for (const candidate of candidates) {
-      if (!candidate) continue;
-      if (candidate.scrollHeight > candidate.clientHeight + 20) containers.add(candidate);
     }
   }
-  let count = 0;
-  for (const container of containers) {
-    // Sample each position after the render delay; two synchronous scrolls
-    // previously skipped the first position on virtualized lists.
-    const last = Math.max(0, container.scrollHeight - container.clientHeight);
-    const rounds = runtimeConfig.scrollRounds;
-    const target = rounds > 1 ? Math.round(last * round / (rounds - 1)) : last;
-    const previous = positions.get(container);
-    if (previous && previous.last !== container.scrollTop) continue;
-    const initial = previous?.initial ?? container.scrollTop;
-    container.scrollTop = target;
-    positions.set(container,{initial,last:container.scrollTop});
-    container.dispatchEvent(new Event("scroll", { bubbles: true }));
-    count++;
+  return containers;
+}
+
+// Offscreen rows are already parsed. Only treat a list as fully mounted if
+// readable rows span its extent, not just the ends of a virtual spacer.
+function mountedRows(panel, config) {
+  const top = panel.getBoundingClientRect().top + panel.clientTop;
+  const origin = top - panel.scrollTop;
+  const rows = notificationRows(config, panel).map(row => row.getBoundingClientRect()).sort((a,b) => a.top-b.top);
+  let end = 0;
+  for (const row of rows) {
+    if (row.top - origin > end + 16) break;
+    end = Math.max(end, row.bottom - origin);
   }
-  return count;
+  // An old row in the overlapping margin is not evidence of a new window.
+  const middle = top + panel.clientHeight / 2;
+  return {
+    height: panel.scrollHeight,
+    full: end > 0 && end >= panel.scrollHeight - 16,
+    populated: rows.length > 0,
+    centered: rows.some(row => row.bottom >= middle - 16 && row.top <= middle + 16)
+  };
+}
+
+function movePanel(panel, top) {
+  if (panel.scrollTo) panel.scrollTo({top, behavior:"instant"});
+  else panel.scrollTop = top;
+}
+
+async function scrollNotificationSurfaces(config, collect, deadline, url) {
+  const panels = notificationScrollers(config);
+  const completed = new Map();
+  let remaining = 96;
+  for (const panel of panels) {
+    const initial = panel.scrollTop ?? 0;
+    const inbox = panel.closest(INBOX);
+    const bottom = () => Math.max(0, panel.scrollHeight - panel.clientHeight);
+    const stride = () => Math.floor(panel.clientHeight * 0.8);
+    if ((inbox && inboxBlocked(inbox)) || !stride()) return false;
+    let mounted = mountedRows(panel, config);
+    // A complete DOM snapshot needs no scrolling to prove coverage. Keep
+    // probing ordinary short lists for lazy appends when scrolling is on.
+    if (!config.scrollRounds || (mounted.full && initial + bottom() >= remaining * stride())) {
+      if (!mounted.full) return false;
+      completed.set(panel, panel.scrollHeight);
+      continue;
+    }
+    let last = initial;
+    let interrupted = false;
+    const cancel = () => { interrupted = true; };
+    const inputs = ["wheel", "touchstart", "pointerdown"];
+    for (const type of inputs) panel.addEventListener?.(type, cancel, {passive:true, capture:true});
+    let changedAt = 0;
+    const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => { changedAt = Date.now(); });
+    observer?.observe(panel, {subtree:true, childList:true, characterData:true, attributes:true,
+      attributeFilter:["aria-label","aria-busy","aria-hidden"]});
+    const current = () => !interrupted && location.href === url && panel.isConnected !== false && isVisible(panel) &&
+      panel.scrollTop === last && !panel.closest("[aria-hidden=true]");
+    try {
+      let ascending = true;
+      while (true) {
+        if (Date.now() >= deadline || remaining-- <= 0 || !stride()) return false;
+        // Recompute after every render, including on the way up from a
+        // user's saved position. Never stretch a stride to meet a budget.
+        const target = ascending ? Math.max(0, last - stride()) : Math.min(bottom(), last + stride());
+        changedAt = 0;
+        const started = Date.now();
+        movePanel(panel, target);
+        last = panel.scrollTop;
+        if (Math.abs(last - target) > 1) return false;
+        if (target === 0) ascending = false;
+        panel.dispatchEvent(new Event("scroll", { bubbles: true }));
+        // Static lists need no repeat parse. Recycled rows need time to
+        // change and settle; the tail also needs time to append another page.
+        const tail = last >= bottom() - 1;
+        const wait = Math.max(config.scrollDelayMs, 500);
+        const limit = Math.min(deadline, started + wait + 1000);
+        while (true) {
+          await delay(observer ? 40 : wait);
+          if (!current() || Date.now() >= limit) return false;
+          if (inbox && inboxBlocked(inbox)) continue;
+          const elapsed = Date.now() - started;
+          if (observer && (tail || (!mounted.full && !changedAt)) && elapsed < wait) continue;
+          if (changedAt && Date.now() - changedAt < 100) continue;
+          if (mounted.full && !changedAt && !tail && mounted.height === panel.scrollHeight) break;
+          mounted = mountedRows(panel, config);
+          if (inbox && (!mounted.populated || (!mounted.full && !mounted.centered && !changedAt))) continue;
+          if (!collect()) return false;
+          break;
+        }
+        if (!ascending && last >= bottom() - 1) break;
+      }
+      completed.set(panel, panel.scrollHeight);
+    } finally {
+      observer?.disconnect();
+      for (const type of inputs) panel.removeEventListener?.(type, cancel, true);
+      if (!interrupted && panel.isConnected !== false && panel.scrollTop === last && last !== initial) {
+        movePanel(panel, initial);
+      }
+    }
+  }
+  return [...notificationScrollers(config)].every(panel => completed.get(panel) === panel.scrollHeight);
 }
 
 function findClickable(element) {
@@ -737,7 +889,8 @@ function findClickable(element) {
 function notificationSurfaceVisible(runtimeConfig = DEFAULT_RUNTIME_CONFIG) {
   return queryAllDeep(
     selectorList(runtimeConfig.notificationSurfaceSelectors, NOTIFICATION_SURFACE_SELECTORS).join(",")
-  ).some(isVisible);
+  ).some(panel => isVisible(panel) && !panel.closest("[aria-hidden=true]") &&
+    (panel.localName !== "tp-yt-iron-dropdown" || panel.querySelector(INBOX + "," + ROW_SELECTOR)));
 }
 
 function clickLikeUser(element) {

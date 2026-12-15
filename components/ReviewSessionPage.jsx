@@ -9,14 +9,14 @@ import FinishEvidence from "@/components/FinishEvidence.jsx";
 import { evidenceTiming } from "@/lib/finish-evidence.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
 import {
-  buildReviewQueue, formatReviewShare, initialReviewChannel, reviewChannel, reviewCursor,
+  buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, reviewChannel, reviewCursor,
+  REVIEW_TYPES as TYPES, reviewType,
   retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants
 } from "@/lib/review-session.mjs";
 import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
 const REVIEW_CHANNEL_KEY = "youtube-ab-review-channel";
 const REVIEW_TYPE_KEY = "youtube-ab-review-type";
-const TYPES = ["all", "title", "thumbnail", "unknown"];
 const OTHER_OUTCOMES = REVIEW_OUTCOMES.filter(([value]) => !["A", "B", "C"].includes(value));
 
 export default function ReviewSessionPage({ session }) {
@@ -41,13 +41,18 @@ export default function ReviewSessionPage({ session }) {
 
   useEffect(() => {
     let savedChannel = "";
+    let savedType = "";
     try {
       savedChannel = window.localStorage.getItem(REVIEW_CHANNEL_KEY);
-      const savedType = window.localStorage.getItem(REVIEW_TYPE_KEY);
-      if (TYPES.includes(savedType)) setTestType(savedType);
+      savedType = window.localStorage.getItem(REVIEW_TYPE_KEY);
     } catch {}
-    setChannel(initialReviewChannel(window.location.search, savedChannel));
-    load();
+    const scope = {
+      channel: initialReviewChannel(window.location.search, savedChannel),
+      testType: initialReviewType(window.location.search, savedType)
+    };
+    setChannel(scope.channel);
+    setTestType(scope.testType);
+    load("", false, scope);
     return () => {
       requestId.current += 1;
       reader.current?.abort();
@@ -68,7 +73,7 @@ export default function ReviewSessionPage({ session }) {
     return () => window.clearTimeout(timer);
   }, [undoAction]);
 
-  async function load(preferred, restart = false) {
+  async function load(preferred, restart = false, scope = { channel, testType }) {
     const id = ++requestId.current;
     reader.current?.abort();
     reader.current = new AbortController();
@@ -83,10 +88,10 @@ export default function ReviewSessionPage({ session }) {
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok || !Array.isArray(payload.runs)) throw new Error(payload.error || "Could not load review queue.");
       if (id !== requestId.current) return null;
-      const updated = payload.runs.map((item) => ({ ...item, testType: item.testType || "unknown" }));
+      const updated = payload.runs.map((item) => ({ ...item, testType: reviewType(item) }));
       const open = new Set(buildReviewQueue(updated).map(reviewKey));
       const retained = restart ? [] : retainedReviewSkips(runs, updated, skipped);
-      const next = reviewSession(updated, { channel, testType }, retained, []).queue;
+      const next = reviewSession(updated, scope, retained, []).queue;
       setSelected(restart ? "" : reviewCursor(next, queue, preferred || reviewKey(run)));
       setSkipped(retained);
       setHandledRuns((items) => restart ? [] : items.filter((item) => !open.has(reviewKey(item))));
@@ -354,6 +359,9 @@ export default function ReviewSessionPage({ session }) {
                   <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
                 ) : null}
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
+                {run.uncertainVideo && <p className="rs-message rs-warning">
+                  Studio reported a finish, but the video ID is unverified. Check the exact title in the channel before saving a decision.
+                </p>}
                 <dl className="rs-timing">
                   {evidenceTiming(run).map(([label, value]) => (
                     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
@@ -361,7 +369,8 @@ export default function ReviewSessionPage({ session }) {
                 </dl>
                 <a className="rs-link" href={studioDestination(run)} target="_blank" rel="noreferrer"
                   onClick={() => setOpenedStudioRun(run.testRunId)}>
-                  <ExternalLink size={16} />{openedStudioRun === run.testRunId ? "Reopen Studio" : "Open Studio"}
+                  <ExternalLink size={16} />{run.uncertainVideo ? "Open channel in Studio" :
+                    openedStudioRun === run.testRunId ? "Reopen Studio" : "Open Studio"}
                 </a>
                 <FinishEvidence run={run} compact />
               </section>

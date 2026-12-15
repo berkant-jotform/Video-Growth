@@ -1,4 +1,4 @@
-import { channelKey, expectedChannel, studioChannelId, watcherId } from "./reliability-core.js";
+import { channelKey, monitoringScope, watcherId } from "./reliability-core.js";
 
 const $ = id => document.getElementById(id);
 const send = message => chrome.runtime.sendMessage(message);
@@ -11,6 +11,7 @@ let revision = 0;
 let missing = [];
 let active = false;
 let configured = false;
+let displayedRows = [];
 
 function node(tag, text, className = "") {
   const el = document.createElement(tag);
@@ -28,43 +29,58 @@ function receiptState(scan, receipt) {
       receipt.expectedChannelId !== receipt.observedChannelId || receipt.readVerified !== true ||
       !["rows", "empty", "accessibility"].includes(receipt.readMethod) ||
       receipt.status !== "checked" || receipt.committed !== true ||
-      receipt.error || receipt.deferred || receipt.queued) return "Partial";
+      receipt.error || receipt.deferred || receipt.queued || receipt.truncated) return "Partial";
   const scope = receipt.scope?.testType || scan.scope?.testType || "all";
   if (scope !== "all") return scope === "title" ? "Titles only" : "Scoped";
   return "Verified";
 }
 
-function channelRows(targets, urls, scan) {
-  const open = new Set(urls.map(studioChannelId).filter(Boolean));
-  return targets.map(target => {
+function channelRows(targets, openIds, scan, primaryId, uncertain) {
+  const open = new Set(openIds);
+  const validIds = new Set(monitoringScope("", targets, openIds).ids);
+  const displayed = new Set();
+  return targets.filter(target => {
+    const id = watcherId(target);
+    if (!validIds.has(id)) return true;
+    if (displayed.has(id)) return false;
+    displayed.add(id);
+    return true;
+  }).map(target => {
     const label = target.label || target.channel || watcherId(target) || "Studio";
     const id = watcherId(target);
-    const valid = id && studioChannelId(target.url) === id && expectedChannel(label, targets) === id;
+    const valid = validIds.has(id);
     const receipts = list(scan.receipts).filter(item => item.expectedChannelId === id);
     const receipt = receipts.length === 1 ? receipts[0] : null;
     const status = !valid ? "Needs ID" : receipts.length > 1 ? "Partial" : receiptState(scan, receipt);
-    return { target, label, valid, receipt, status, open: valid && open.has(id) };
+    const primary = Boolean(primaryId && id === primaryId);
+    const unknown = uncertain && valid && !open.has(id);
+    const optional = Boolean(primaryId && !primary && !open.has(id) && !unknown);
+    return { target, label, valid, receipt, status: optional && valid ? "On demand" : status, unknown,
+      primary, optional, open: valid && open.has(id) };
   });
 }
 
-function drawChannels(rows) {
+function drawChannels(rows, progress) {
   $("coverage").hidden = !rows.length;
   $("watcherCount").textContent = rows.filter(row => row.open).length + " of " + rows.length + " tabs open";
   $("watcherButtons").replaceChildren(...rows.map(row => {
     const line = node("div", "", "channel");
     const info = node("div", "");
     const last = row.receipt ? " · " + time(row.receipt.checkedAt) : "";
-    let detail = row.open ? "Tab open" : row.valid ? "Tab closed" : "Not configured";
+    let detail = row.open ? "Tab open" : row.unknown ? "Tab unknown" : row.valid ? "Tab closed" : "Not configured";
     if (row.open && row.status === "Verified" && row.receipt.candidates === 0) detail = "No A/B finishes found";
     if (row.open && row.status === "Partial" && row.receipt) {
       if (row.receipt.expectedChannelId !== row.receipt.observedChannelId) detail = "Check Studio account";
       else if (row.receipt.deferred || row.receipt.queued) detail = "Delivery pending";
       else if (row.receipt.readMethod === "unread") detail = "Bell not verified";
     }
-    info.append(node("strong", row.label), node("small", detail + last));
-    const badge = node("span", row.status, "badge " + (row.status === "Verified" ? "ok" : row.status === "Unchecked" ? "" : "warn"));
+    const checking = progress?.channels?.includes(watcherId(row.target));
+    const subtitle = row.optional && row.valid ? "Tab closed" : (row.primary ? "Primary · " : "") + detail + last;
+    info.append(node("strong", row.label), node("small", checking ? "Reading notifications" : subtitle));
+    const badge = checking ? node("span", "Checking", "badge") :
+      node("span", row.status, "badge " + (row.status === "Verified" ? "ok" : row.optional || row.status === "Unchecked" ? "" : "warn"));
     line.append(info, badge);
-    if (row.valid && !row.open) {
+    if (row.valid && !row.open && !row.unknown) {
       const button = node("button", "Open", "open");
       button.title = "Open " + row.label + " and check channels";
       button.setAttribute("aria-label", button.title);
@@ -105,6 +121,14 @@ function health(title, text, action, label, tone = "") {
   $("primaryTitle").textContent = label;
 }
 
+function showProgress(progress) {
+  active = true;
+  health("Check in progress", progress?.message || "Preparing Studio check...", "refresh", "Refresh status");
+  $("summary").textContent = "Counts reflect the last completed check.";
+  drawChannels(displayedRows, progress);
+  controls();
+}
+
 function controls() {
   for (const button of document.querySelectorAll("button:not(#options)")) {
     button.disabled = busy || (button.id !== "smartStart" && (active || !configured));
@@ -115,17 +139,17 @@ function controls() {
 async function render() {
   const current = ++revision;
   try {
-    const [control, config, local, tabs] = await Promise.all([
+    const [control, config, local] = await Promise.all([
       send({ type: "get-control-status" }),
       send({ type: "get-connector-config" }).catch(error => ({ ok: false, error: error.message })),
       chrome.storage.local.get(["lastHeartbeatAt", "lastHeartbeatOk", "lastEventPostAt", "lastEventPostOk",
-        "lastStudioScanResult", "lastStudioScanAt", "lastAppBridgeRepairResult"]),
-      chrome.tabs.query({ url: "https://studio.youtube.com/*" })
+        "lastStudioScanResult", "lastStudioScanAt", "lastAppBridgeRepairResult"])
     ]);
     if (current !== revision) return;
     if (!control?.ok) throw new Error(control?.error || "Watcher status unavailable.");
+    if (!Array.isArray(control.openIds)) throw new Error("Studio tab status unavailable.");
     configured = Boolean(control.configured);
-    active = Boolean(control.activeJob);
+    active = Boolean(control.activeJob || control.progress);
     const scan = control.lastScan || local.lastStudioScanResult || {};
     const targets = [...list(config?.watcherTabs)];
     for (const channel of list(config?.channels)) {
@@ -134,11 +158,16 @@ async function render() {
         targets.push({ label: channel });
       }
     }
-    const rows = channelRows(targets, tabs.map(tab => tab.url), scan);
-    const count = rows.filter(row => row.status === "Verified").length;
-    missing = rows.filter(row => row.valid && !row.open).map(row => row.target);
-    $("ratio").textContent = rows.length ? count + "/" + rows.length : "—";
-    $("meter").style.setProperty("--progress", (count / (rows.length || 1) * 100) + "%");
+    const openIds = list(control.openIds);
+    const { scopeError, missingPrimary } = monitoringScope(control.primaryId, targets, openIds, control.unresolvedEditors);
+    const rows = channelRows(targets, openIds, scan, control.primaryId, Boolean(control.unresolvedEditors));
+    const tracked = rows.filter(row => !row.optional);
+    displayedRows = rows;
+    const count = tracked.filter(row => row.status === "Verified").length;
+    missing = rows.filter(row => row.valid && !row.open && !row.unknown).map(row => row.target);
+    $("openAll").hidden = !control.primaryId || !missing.length;
+    $("ratio").textContent = !scopeError && tracked.length ? count + "/" + tracked.length : "—";
+    $("meter").style.setProperty("--progress", (scopeError ? 0 : count / (tracked.length || 1) * 100) + "%");
     drawChannels(rows);
     drawLog(scan, local);
     const pending = control.pending || {};
@@ -148,21 +177,30 @@ async function render() {
       pending.deadCount && pending.deadCount + " failed deliveries"
     ].filter(Boolean).join(" · ");
     if (active) {
-      health("Check in progress", "Reading Studio notifications.", "refresh", "Refresh status");
+      showProgress(control.progress);
     } else if (!configured || !config || config.ok === false) {
       health(configured ? "Dashboard unavailable" : "Connect your browser",
         configured ? config?.error || "Could not load channels." : "No dashboard connection configured.",
         "settings", "Connection settings", "warn");
+    } else if (missingPrimary) {
+      health("Primary channel missing", "Choose a current channel on the dashboard's Extension page.",
+        "settings", "Connection settings", "warn");
+    } else if (scopeError) {
+      health("Incomplete Studio scope", scopeError, "scan", "Check now", "warn");
     } else if (!rows.some(row => row.valid)) {
       health("No channels ready", "Channel IDs are missing from the dashboard.", "settings", "Connection settings", "warn");
     } else {
-      const complete = count === rows.length && scan.status === "completed";
+      const complete = count === tracked.length && scan.status === "completed";
+      const openMissing = !control.primaryId && missing.length;
       const problem = pending.count || pending.deadCount || pending.unscopedCount || local.lastHeartbeatOk === false;
       const title = problem ? local.lastHeartbeatOk === false ? "Connection failed" : "Delivery needs attention" :
-        complete ? "All channels verified" : scan.status === "cancelled" ? "Check cancelled" :
+        complete ? control.primaryId ? "Monitoring verified" : "All channels verified" : scan.status === "cancelled" ? "Check cancelled" :
         scan.receipts?.length ? "Partial coverage" : "Ready to check";
-      health(title, count + " of " + rows.length + " channels verified in the last 3 hours.",
-        missing.length ? "open" : "scan", missing.length ? "Open missing tabs & check" : "Check now",
+      const summary = control.primaryId && tracked.length === 1
+        ? tracked[0].label + " is primary. Other channels are checked when open."
+        : count + " of " + tracked.length + " channels verified in the last 3 hours.";
+      health(title, summary,
+        openMissing ? "open" : "scan", openMissing ? "Open missing tabs & check" : "Check now",
         complete && !problem ? "ok" : "warn");
     }
   } catch (error) {
@@ -179,6 +217,7 @@ async function render() {
 
 function resultText(type, result) {
   const scan = result?.scan || result;
+  if (scan?.diagnosis?.code === "scope") return scan.diagnosis.message;
   if (scan?.receipts?.length) {
     const verified = scan.receipts.filter(item => receiptState(scan, item) === "Verified").length;
     const sum = key => scan.receipts.reduce((total, item) => total + Number(item[key] || 0), 0);
@@ -197,11 +236,13 @@ async function perform(message, text, tool = false) {
   controls();
   const output = $(tool ? "toolStatus" : "summary");
   output.textContent = text;
+  if (["scan-studio-tab", "open-watcher-tabs"].includes(message.type)) showProgress();
   try {
     const response = await send(message);
     await render();
     output.textContent = resultText(message.type, response);
   } catch (error) {
+    await render();
     output.textContent = error.message || "Action failed.";
   } finally {
     busy = false;
@@ -210,6 +251,7 @@ async function perform(message, text, tool = false) {
 }
 
 $("versionBadge").textContent = "v" + chrome.runtime.getManifest().version;
+$("openAll").onclick = () => perform({ type: "open-watcher-tabs", targets: missing, onlyMissing: true }, "Opening channels...", true);
 $("options").onclick = () => chrome.runtime.openOptionsPage();
 $("smartStart").onclick = () => {
   const action = $("smartStart").dataset.action;
@@ -223,6 +265,11 @@ $("openNotifications").onclick = () => perform({ type: "open-notification-page" 
 $("deepScan").onclick = () => perform({ type: "deep-scan-active-videos" }, "Checking active test pages...", true);
 $("heartbeat").onclick = () => perform({ type: "send-heartbeat" }, "Testing connection...", true);
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (!busy && area === "local" && ["lastStudioScanResult", "activeConnectorJob", "pendingLocalScan"].some(key => key in changes)) render();
+  if (area !== "local") return;
+  if (changes.studioProgress?.newValue) {
+    showProgress(changes.studioProgress.newValue);
+  } else if (!busy && ["lastStudioScanResult", "activeConnectorJob", "pendingLocalScan", "studioProgress"].some(key => key in changes)) {
+    render();
+  }
 });
 render();

@@ -27,10 +27,10 @@ function storage(data) {
 }
 
 // Evaluate the actual service worker with isolated Chrome storage and no network.
-function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, config = {}, profile = {}, clock = Date } = {}) {
+function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, config = {}, profile = {}, clock = Date, primaryId = "" } = {}) {
   const requests = [];
   const noop = { addListener() {} };
-  const runtime = { onStartup: noop, onInstalled: { addListener(fn) { runtime.install = fn; } },
+  const runtime = { getURL: file => "chrome-extension://fixture/" + file, onStartup: noop, onInstalled: { addListener(fn) { runtime.install = fn; } },
     onMessage: { addListener(fn) { runtime.dispatch = fn; } } };
   const chrome = {
     storage: { local: storage(local), sync: storage({ appUrl: "https://example.invalid", connectorId: "device" }) },
@@ -47,6 +47,7 @@ function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jo
     shouldRetryOutboxItem: item => core.shouldRetryOutboxItem(item, clock.now()),
     nextRetryAt: attempts => core.nextRetryAt(attempts, clock.now()),
     fetch: async (target, init) => {
+      if (target === "chrome-extension://fixture/monitoring.json") return {ok:true,json:async()=>({primaryId})};
       const path = new URL(target).pathname;
       const body = JSON.parse(init.body || "{}");
       requests.push({ path, body });
@@ -260,6 +261,180 @@ const heartbeat = { name: "youtube-ab-heartbeat" };
 const poll = { name: "youtube-ab-command-poll" };
 const noJob = () => ({ ok: true, job: null });
 const unread = { ok: true, events: [], diagnostics: { url, channelId: id, readMethod: "unread" } };
+
+const secondary = { ...tab, id: 2, url: url.replace(id, other) };
+const personalConfig = { channels:["Jotform","Jotform Apps"],
+  watcherTabs:[{label:"Jotform", url},{label:"Jotform Apps",url:secondary.url}] };
+const emptyBell = tab => ({ok:true, events:[], diagnostics:{channelId:core.studioChannelId(tab.url),url:tab.url,readMethod:"empty"}});
+
+const monitoringSender = { url: "https://video-growth.vercel.app/extension", frameId: 0 };
+function autoWorker(options) {
+  const job = { mode: "monitoring", jobId: "auto", channels: ["Jotform"], status: "running" };
+  const w = worker({ primaryId: id, config: personalConfig, tabs: [tab],
+    jobs: (_, body) => ({ ok: true, job: Object.assign(job, body) }), ...options });
+  w.chrome.storage.sync.get = async () => ({ appUrl: new URL(monitoringSender.url).origin, connectorId: "device" });
+  return { w, job, read: () => w.browserMonitoring({ type: "get-monitoring" }, monitoringSender) };
+}
+
+test("Auto reads fresh settings before each click and checks each current ID once", async () => {
+  const tabs = [tab];
+  const channels = ["Jotform", "Apps", "Sign", "Podcast"];
+  const targets = channels.map((label, index) => ({ label, url: url.slice(0, -1) + (index + 2) }));
+  const config = { channels, watcherTabs: targets };
+  const { w, job, read } = autoWorker({ tabs, config, capture: n => emptyBell(tabs[n - 1]) });
+  assert.deepEqual((await read()).channels, ["Jotform"]);
+  w.local.lastConnectorConfig = { watcherTabs: targets.slice(0, 1) };
+  tabs.push(...targets.slice(1).map((target, i) => ({ ...tab, id: i + 2, url: target.url })), { ...tab, id: 5 });
+  job.channels = (await read()).channels;
+  assert.deepEqual(job.channels, channels);
+  assert.equal((await w.runConnectorScanJob(job.jobId)).status, "completed");
+  assert.deepEqual(Array.from(job.result.coverage, r => r.observedChannelId), targets.map(core.watcherId));
+});
+
+test("Auto rejects stale config, replaced primary, ambiguous IDs and changed open scope at claim", async () => {
+  const original = personalConfig.watcherTabs[0];
+  const replacement = { ...original, url: secondary.url };
+  for (const settings of [
+    { watcherTabs: [replacement] },
+    { watcherTabs: [original, replacement] },
+    { watcherTabs: [original, { ...original, label: "Other" }] },
+    { ...personalConfig, ok: false },
+    personalConfig
+  ]) {
+    const config = { ...personalConfig };
+    const tabs = [tab];
+    let captures = 0;
+    const { w, job, read } = autoWorker({ config, tabs, capture: () => { captures++; return emptyBell(secondary); } });
+    job.channels = (await read()).channels;
+    tabs.push(secondary);
+    Object.assign(config, settings);
+    if (settings.ok === false) await assert.rejects(read(), /config failed/);
+    else if (settings !== personalConfig) assert.equal((await read()).missingPrimary, true);
+    assert.equal((await w.runConnectorScanJob(job.jobId)).status, "partial");
+    assert.equal(captures, 0);
+    assert.equal(job.result.coverage.some(r => r.committed), false);
+    assert.equal(job.result.diagnosis.code, "scope");
+  }
+});
+
+test("a replacement with the same label cannot be scanned as an optional channel of a removed primary", async () => {
+  const config = { channels: ["Jotform"], watcherTabs: [{ label: "Jotform", url: secondary.url }] };
+  let captures = 0;
+  const { w } = autoWorker({ tabs: [secondary], config, capture: () => { captures++; return emptyBell(secondary); } });
+  const scan = await w.runLocalScan({ type: "scan-studio-tab" });
+  assert.equal(scan.status, "partial");
+  assert.equal(scan.diagnosis.code, "scope");
+  assert.equal(captures, 0);
+});
+
+test("sleeping and unresponsive editors prevent Auto success without waking or focusing a tab", async () => {
+  const editor = { ...secondary, url: "https://studio.youtube.com/video/abcdefghijk/edit" };
+  const { w, read } = autoWorker({ tabs: [tab, editor], capture: () => emptyBell(tab) });
+  const touched = [];
+  for (const action of ["reload", "update", "create", "remove"]) w.chrome.tabs[action] = async () => touched.push(action);
+  w.chrome.tabs.sendMessage = async (n, message) => {
+    if (n === 1) return emptyBell(tab);
+    touched.push(message.type);
+    return {};
+  };
+  for (const state of ["discarded", "frozen"]) {
+    editor[state] = true;
+    assert.match((await read()).scopeError, /editors/);
+    assert.equal((await w.buildControlStatus()).unresolvedEditors, 1);
+    const scan = await w.requestStudioScrapeGuarded({ passive: true });
+    assert.equal(scan.status, "partial");
+    assert.equal(scan.receipts[0].committed, true);
+    assert.equal(scan.diagnosis.code, "scope");
+    editor[state] = false;
+  }
+  assert.deepEqual(touched, []);
+  assert.equal(w.local.passiveMonitor.warning, true);
+  assert.match((await read()).scopeError, /editors/);
+  w.chrome.tabs.sendMessage = async () => ({ channelId: other, url: url });
+  assert.match((await read()).scopeError, /editors/);
+  w.chrome.tabs.sendMessage = async n => n === 2 ? { channelId: other, url: editor.url } : emptyBell(tab);
+  assert.deepEqual((await read()).channels, personalConfig.channels);
+  assert.deepEqual(Array.from((await w.buildControlStatus()).openIds), [id, other]);
+});
+
+test("a truncated list delivers captured events but never verifies the channel or job", async () => {
+  const { w, job } = autoWorker({ capture: () => ({ ...captured,
+    diagnostics: { ...captured.diagnostics, readMethod: "rows", truncated: true } }) });
+  assert.equal((await w.runConnectorScanJob(job.jobId)).status, "partial");
+  const [receipt] = job.result.coverage;
+  assert.equal(receipt.accepted, 1);
+  assert.equal(receipt.truncated, true);
+  assert.equal(receipt.readVerified, false);
+  assert.equal(receipt.committed, false);
+  assert.equal(sanitizeReceipts(w.local.lastStudioScanResult)[0].committed, false);
+});
+
+test("personal monitoring uses the installed primary plus exact open Studio IDs, not closed or duplicate tabs",async()=>{
+  const tabs=[tab], created=[], checked=[];
+  const w=worker({tabs, primaryId:id, config:personalConfig, jobs:noJob, profile:{openYoutubeFallback:true},
+    capture:tabId=>{checked.push(tabId);return emptyBell(tabs.find(t=>t.id===tabId));}});
+  w.chrome.tabs.create=async data=>{created.push(data);throw new Error("Unexpected tab");};
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.deepEqual(w.local.lastStudioScanResult.scope.channels,["Jotform"]);
+  assert.equal(w.local.lastStudioScanResult.status,"completed");
+  tabs.push(secondary,{...secondary,id:3});
+  await w.runLocalScan({type:"scan-studio-tab"});
+  assert.deepEqual(w.local.lastStudioScanResult.scope.channels,["Jotform","Jotform Apps"]);
+  tabs.splice(1);
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.deepEqual(w.local.lastStudioScanResult.scope.channels,["Jotform"]);
+  assert.deepEqual(checked,[1,1,2,1]);
+  assert.deepEqual(created,[]);
+  assert.equal(w.local.passiveMonitor.warning,false);
+});
+
+test("closing an optional tab mid-check doesn't trigger a recovery tab or failed passive coverage", async()=>{
+  const tabs=[tab,secondary], created=[];
+  const w=worker({tabs, primaryId:id, config:personalConfig, jobs:noJob, profile:{openYoutubeFallback:true},
+    capture:tabId=>tabId===1?emptyBell(tab):{...unread,diagnostics:{channelId:other,url:secondary.url,readMethod:"unread"}}});
+  const get=w.chrome.tabs.get;
+  let reads=0;
+  w.chrome.tabs.get=async tabId=>{
+    if (tabId===2 && ++reads===3) tabs.pop();
+    return get(tabId);
+  };
+  w.chrome.tabs.create=async data=>{created.push(data);throw new Error("Unexpected tab");};
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(w.local.lastStudioScanResult.status,"completed");
+  assert.deepEqual(w.local.lastStudioScanResult.scope.channels,["Jotform"]);
+  assert.deepEqual(created,[]);
+});
+
+test("missing primary is reopened alone, and a renamed or removed ID never binds by name",async()=>{
+  const tabs=[],created=[];
+  const w=worker({tabs,primaryId:id,config:personalConfig,profile:{openYoutubeFallback:true},capture:()=>emptyBell(tab)});
+  w.chrome.tabs.create=async data=>{created.push(data.url);tabs.push(tab);return tab;};
+  assert.equal((await w.runLocalScan({type:"scan-studio-tab"})).ok,true);
+  assert.deepEqual(created,[url]);
+  const rename=core.monitoringScope(id,[{label:"New name",url}],[]);
+  assert.deepEqual(rename.channels,["New name"]);
+  const replaced=core.monitoringScope(id,[{label:"Jotform",url:secondary.url}],[]);
+  assert.equal(replaced.missingPrimary,true);
+  assert.deepEqual(replaced.channels,[]);
+});
+
+test("browser preference is local, validates the connected dashboard and is independent of manual scope",async()=>{
+  const w=worker({tabs:[tab,secondary],primaryId:id,config:personalConfig,capture:()=>emptyBell(secondary)});
+  const sender={url:"https://video-growth.vercel.app/extension",frameId:0};
+  w.chrome.storage.sync.get=async()=>({appUrl:"https://video-growth.vercel.app"});
+  const save=primaryId=>w.browserMonitoring({type:"set-monitoring",primaryId},sender);
+  await assert.rejects(save("UCmissingchannel"));
+  await assert.rejects(w.browserMonitoring({type:"set-monitoring",primaryId:""},{...sender,frameId:3}));
+  await save(other);
+  assert.equal(await w.primaryChannel(),other);
+  await save("");
+  assert.equal(await w.primaryChannel(),"");
+  await save(id);
+  const result=await w.runLocalScan({type:"scan-studio-tab",channelScope:["Jotform Apps"]});
+  assert.equal(result.receipts.length,1);
+  assert.equal(result.receipts[0].channel,"Jotform Apps");
+  assert.equal(await w.primaryChannel(),id);
+});
 
 function observeBadge(w) {
   const state = {};
@@ -582,6 +757,58 @@ test("a second tab can verify the same channel when the first has no usable read
   assert.equal(scan.ok, true);
 });
 
+test("unread background bells use bounded, exact-channel retries with no activation or stale receipts", async () => {
+  const channels = ["Jotform","AI Agents Podcast","AI Agents","Apps"];
+  const targets = channels.map((label,i) => ({label,url:url.slice(0,-1)+i}));
+  const tabs = targets.map((target,i) => ({...tab, id:i+1, url:target.url, frozen:i===3}));
+  const w = worker({tabs, config:{channels,watcherTabs:targets}, profile:{openYoutubeFallback:true}});
+  const created = [], closed = [], listeners = new Set();
+  let concurrent = 0, peak = 0;
+  w.chrome.tabs.onActivated = {addListener:fn=>listeners.add(fn),removeListener:fn=>listeners.delete(fn)};
+  w.chrome.tabs.create = async data => {
+    assert.equal(data.active,false);
+    const target = {...tab, ...data, id:10+created.length, windowId:44};
+    created.push(target);
+    tabs.push(target);
+    peak = Math.max(peak,++concurrent);
+    return target;
+  };
+  w.chrome.tabs.remove = async id => { closed.push(id); };
+  w.chrome.tabs.sendMessage = async (tabId,message) => {
+    const current = tabs.find(t=>t.id===tabId);
+    const channelId = core.studioChannelId(current.url);
+    const diagnostics = {url:current.url,channelId,readMethod:"unread"};
+    if(tabId<10) return {...unread,diagnostics};
+    assert.equal(message.freshChannelId,channelId);
+    assert.ok(w.local.studioProgress.channels.includes(channelId));
+    await new Promise(resolve=>setImmediate(resolve));
+    concurrent--;
+    if(tabId===11) for(const activate of listeners) activate({tabId});
+    if(tabId===12) current.pinned=true;
+    if(tabId===13) current.url="https://studio.youtube.com/channel/UC9999999999999999999999";
+    return {...unread,diagnostics:{...diagnostics,readMethod:"accessibility"}};
+  };
+  const result=await w.runLocalScan({type:"scan-studio-tab"});
+  assert.deepEqual(created.map(item=>item.id),[10,11,12,13]);
+  assert.equal(peak,2);
+  assert.deepEqual(closed,[10]);
+  assert.equal(listeners.size,0);
+  assert.equal(w.local.studioProgress,undefined);
+  const redirected = result.receipts.filter(r=>!r.committed);
+  assert.equal(redirected.length,1);
+  assert.ok(redirected[0].observedChannelId !== "UC9999999999999999999999");
+  assert.equal(result.status,"partial");
+});
+
+test("open-tabs-only never opens a recovery page even when a configured bell is unread",async()=>{
+  const w=worker({tabs:[tab],capture:()=>unread,profile:{openYoutubeFallback:true}});
+  let opened=0;
+  w.chrome.tabs.create=async()=>{opened++;};
+  const result=await w.runLocalScan({type:"scan-studio-tab",openTabsOnly:true});
+  assert.equal(result.status,"partial");
+  assert.equal(opened,0);
+});
+
 test("cancellation before first channel never reports complete or posts evidence", async () => {
   const w = worker({ tabs: [tab], capture: () => captured, jobs: (path, body) => ({
     ok: true, job: { jobId: "job", channels: ["Apps"], claimedBy: "device", status: body.status || "cancel_requested" }
@@ -594,7 +821,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.1.1");
+  assert.equal(manifest.version, "2.1.4");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

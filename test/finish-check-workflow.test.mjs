@@ -2,6 +2,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runFinishCheckWorkflow } from "../lib/finish-check-workflow.mjs";
 
+test("a late Studio receipt counts only unique new confirmations in the checked scope", async () => {
+  const run = { testId:"old", channel:"Jotform", testType:"title", queueStatus:"confirmed_finished" };
+  const fresh = { ...run, testId:"fresh" };
+  let deliver;
+  const { operation } = await runFinishCheckWorkflow({
+    channels:["Jotform"], testType:"title", initialRuns:[run, {...fresh,queueStatus:"watching"}],
+    checkSignals: () => new Promise(resolve => { deliver = resolve; }),
+    refreshQueue: async onRead => {
+      onRead();
+      deliver({ok:true});
+      return {ok:true,runs:[run],payload:{summary:{newlyFinished:0},warnings:["cache"]}};
+    },
+    refreshDashboard: async () => ({ok:true,runs:[
+      run, fresh, {...fresh,testRunId:"sibling"}, {...fresh,testId:"other",channel:"Apps"},
+      {...fresh,testId:"image",testType:"thumbnail"}, {...fresh,testId:"manual",queueStatus:"past_due_check"}
+    ]})
+  });
+  assert.equal(operation.newlyFinished, 1);
+  assert.match(operation.message, /1 new confirmation.*warnings/);
+});
+
 test("finish check refreshes the queue after a successful Studio check", async () => {
   const calls = [];
   const stages = [];

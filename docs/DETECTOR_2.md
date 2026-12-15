@@ -1,9 +1,13 @@
 # Test Finish Detector 2.0
 
-Dashboard release 7.1.1 and Studio extension 2.1.1. These are separate version numbers.
+Dashboard release 7.1.2 and Studio extension 2.1.4. These are separate version numbers.
 Verify deployment through the app status version and the actual extension download, not the source version alone.
 
 ## Daily use
+
+Auto checks the primary channel selected for this browser plus configured channels that already have Studio tabs open. Manual selection overrides Auto for the check. If an editor cannot be identified, select a channel explicitly or restore the sleeping tab and retry. A truncated notification list is partial even if some finishes were delivered.
+
+The check result counts newly confirmed logical tests in the checked scope after both reads. Activity reports the earlier all-channel queue snapshot separately. When a source is unavailable, only fresh rows can receive new automatic matches and missing rows are not retired.
 
 1. In Manage > Extension, configure each channel with the Studio channel URL for that account. Do not use a video page as a channel ID. Add new channels here; renaming a sheet is not a channel configuration change.
 2. Keep Chrome signed in to Studio. Select channels and leave Test type on All to include notifications that do not specify a type. Check now coordinates the extension and the data refresh. Closing the popup does not cancel the worker. Stop check cancels outstanding work, not already committed evidence.

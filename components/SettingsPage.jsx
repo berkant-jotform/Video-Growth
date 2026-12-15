@@ -517,7 +517,7 @@ function SourceTabManager({ tabs, policyJson, excludedJson, onChange }) {
                         : tab.recognized
                           ? tab.readyToArchive
                             ? "Every test row has sheet finish evidence · ready to archive"
-                            : `Scanned for changes · ${Number(tab.monitoringRows || 0)} row${Number(tab.monitoringRows || 0) === 1 ? "" : "s"} still monitored`
+                            : `Scanned for changes · ${Number(tab.monitoringRows || 0)} row${Number(tab.monitoringRows || 0) === 1 ? "" : "s"} without a sheet result`
                           : tab.likelyTestData
                             ? "Active, but A/B headers need attention"
                             : "Active auxiliary tab · switch to Ignore if it is not test data"}

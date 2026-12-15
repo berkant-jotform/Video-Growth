@@ -8,6 +8,7 @@ const STATUS_OPTIONS = [
   ["confirmed_finished", "Confirmed finished"],
   ["applied_change_observed", "Applied change observed"],
   ["past_due_check", "Needs manual check"],
+  ["historical_manual", "Historical checks (90+ days)"],
   ["uncovered", "Needs signal"],
   ["watching", "Watching"],
   ["missing_data", "Missing data"]

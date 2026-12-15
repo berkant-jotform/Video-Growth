@@ -1,4 +1,5 @@
 "use client";
+import useBrowserMonitoring from "./useBrowserMonitoring";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
@@ -44,6 +45,8 @@ import {
 } from "@/lib/finish-check-workflow.mjs";
 import { selectConnectorTarget } from "@/lib/connector-routing.mjs";
 import { matchesDetectorSearch } from "@/lib/detector-filters.mjs";
+import { countNewToday, HISTORICAL_MANUAL_DAYS, istanbulDay, manualCheckView, matchesFinishWindow } from "@/lib/detector-dates.mjs";
+import { reviewChannel, reviewKey, reviewVariants, scopedTests } from "@/lib/review-session.mjs";
 import { pruneChannelFilters } from "@/lib/scan-scope.mjs";
 import {
   highestShareDescription,
@@ -57,6 +60,7 @@ const SECTION_ORDER = [
   "past_due_check",
   "uncovered",
   "watching",
+  "historical_manual",
   "missing_data"
 ];
 
@@ -65,6 +69,7 @@ const SECTION_LABELS = {
   confirmed_finished: "Confirmed Finished",
   applied_change_observed: "Applied Change Observed",
   past_due_check: "Needs Manual Check",
+  historical_manual: `Historical Manual Checks (${HISTORICAL_MANUAL_DAYS}d+)`,
   uncovered: "Needs Signal",
   watching: "Watching",
   needs_review: "Explicit Sheet Finish",
@@ -111,11 +116,19 @@ export default function DetectorPage({ session }) {
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
     const update = () => { if (!document.hidden) setClock(Date.now()); };
-    const timer = setInterval(update, 60000);
+    // Align to the minute so the calendar filters roll over at Istanbul midnight.
+    let timer;
+    const tick = () => {
+      update();
+      timer = setTimeout(tick, 60000 - Date.now() % 60000);
+    };
+    tick();
     document.addEventListener("visibilitychange", update);
+    window.addEventListener("pageshow", update);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("pageshow", update);
     };
   }, []);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
@@ -144,7 +157,8 @@ export default function DetectorPage({ session }) {
   const [modalInitialAction, setModalInitialAction] = useState("");
   const [missedTextModalOpen, setMissedTextModalOpen] = useState(false);
   const [quickSaving, setQuickSaving] = useState("");
-  const [scanChannels, setScanChannels] = useState([]);
+  const [manualChannels, setScanChannels] = useState([]);
+  const [manualScope, setManualScope] = useState(false);
   const [scanType, setScanType] = useState("all");
   const [refreshThumbnails, setRefreshThumbnails] = useState(false);
   const [detectorView, setDetectorView] = useState("classic");
@@ -190,6 +204,10 @@ export default function DetectorPage({ session }) {
     version: "",
     message: "Checking dashboard extension bridge..."
   });
+  const monitoringEnabled = versionAtLeast(extensionBridge.version, "2.1.3");
+  const [monitoring, readMonitoring] = useBrowserMonitoring(monitoringEnabled);
+  const autoScope = Boolean(monitoring?.primaryId && !manualScope);
+  const scanChannels = autoScope ? monitoring.channels : manualChannels;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -314,12 +332,12 @@ export default function DetectorPage({ session }) {
   useEffect(() => {
     try {
       if (!preferencesLoaded) return;
-      window.localStorage.setItem(SCAN_CHANNELS_STORAGE_KEY, JSON.stringify(scanChannels));
+      window.localStorage.setItem(SCAN_CHANNELS_STORAGE_KEY, JSON.stringify(manualChannels));
       window.localStorage.setItem(SCAN_TYPE_STORAGE_KEY, scanType);
     } catch {
       // Scan scope is a personal convenience only.
     }
-  }, [scanChannels, scanType, preferencesLoaded]);
+  }, [manualChannels, scanType, preferencesLoaded]);
 
   useEffect(() => {
     if (!undoAction || undoAction.busy) return undefined;
@@ -484,7 +502,17 @@ export default function DetectorPage({ session }) {
     }
   }
 
-  async function checkForFinishedTests(channels = scanChannels, testType = scanType) {
+  async function liveScope() {
+    if (manualScope || !monitoringEnabled) return null;
+    const current = await readMonitoring();
+    if (current.scopeError) throw new Error(current.scopeError);
+    if (!current.primaryId && autoScope) throw new Error("Your primary channel changed. Check the selected scope and retry.");
+    if (!current.primaryId) return null;
+    if (current.missingPrimary || !current.channels.length) throw new Error("Choose a valid primary channel in Extension settings.");
+    return current;
+  }
+
+  async function checkForFinishedTests(channels, testType = scanType) {
     if (activeScanIdRef.current || checkRunning.current) return;
     if (activeConnectorJobIdRef.current) return checkStudioOnly(activeConnectorJobIdRef.current);
     checkRunning.current = true;
@@ -492,8 +520,11 @@ export default function DetectorPage({ session }) {
     setStoppingScan(false);
     setError("");
     try {
+      const personal = channels ? null : await liveScope();
+      channels ||= personal?.channels || manualChannels;
       const outcome = await runFinishCheckWorkflow({
-        checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, onProgress, channels, testType }),
+        initialRuns: displayedRuns.current, channels, testType,
+        checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, onProgress, channels, testType, personal }),
         refreshQueue: (onDashboardRead) => runScanRequest({
           onDashboardRead, channels, testType, refreshThumbnails:false, label:"selected scope"
         }),
@@ -502,6 +533,8 @@ export default function DetectorPage({ session }) {
         shouldStop: () => cancelRequestedRef.current || lifetime.current.signal.aborted
       });
       notifyCheck(outcome.operation, outcome.refreshResult?.payload?.warnings?.length);
+    } catch (error) {
+      setError(error.message);
     } finally {
       checkRunning.current = false;
       setStoppingScan(false);
@@ -678,7 +711,10 @@ export default function DetectorPage({ session }) {
     cancelRequestedRef.current = false;
     try {
       const outcome = await runFinishCheckWorkflow({
-        checkSignals: (onProgress) => sendExtensionCommand("check-studio-now", { quiet: true, resumeId, onProgress }),
+        checkSignals: async (onProgress) => {
+          const personal = resumeId ? null : await liveScope();
+          return sendExtensionCommand("check-studio-now", { quiet: true, resumeId, onProgress, personal, channels: personal?.channels || manualChannels });
+        },
         refreshQueue: () => refresh({ notify: true }),
         onStage: (stage) => { if (!signal.aborted) setCheckOperation(stage); },
         shouldStop: () => signal.aborted || cancelRequestedRef.current
@@ -731,7 +767,7 @@ export default function DetectorPage({ session }) {
     return result;
   }
 
-  async function sendExtensionCommand(type, { quiet = false, resumeId = "", onProgress, channels = scanChannels, testType = scanType } = {}) {
+  async function sendExtensionCommand(type, { quiet = false, resumeId = "", onProgress, channels = scanChannels, testType = scanType, personal } = {}) {
     const checking = type === "check-studio-now";
     if (checking && !quiet) return checkStudioOnly();
     const signal = lifetime.current.signal;
@@ -739,7 +775,7 @@ export default function DetectorPage({ session }) {
     try {
       const scopeChannels = checking ? channels : [];
       if (checking && (resumeId || connectorSupportsDurableJobs(extensionBridge, connectorStatus))) {
-        const jobId = resumeId || (await createConnectorJob(scopeChannels, testType))?.jobId;
+        const jobId = resumeId || (await createConnectorJob(scopeChannels, testType, personal))?.jobId;
         if (!jobId) throw new Error("Studio did not return a job ID.");
         if (signal.aborted) return { ok: false, cancelled: true };
         const result = await followConnector(jobId, onProgress, signal, resumeId);
@@ -790,13 +826,13 @@ export default function DetectorPage({ session }) {
     }
   }
 
-  async function createConnectorJob(channels, testType) {
-    const targetConnectorId = selectConnectorTarget(connectorStatus, channels);
+  async function createConnectorJob(channels, testType, personal) {
+    const targetConnectorId = personal?.connectorId || selectConnectorTarget(connectorStatus, channels);
     const response = await fetch("/api/connector/jobs", {
       method: "POST",
       signal: AbortSignal.timeout(20000),
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channels, testType, mode: "notifications", targetConnectorId })
+      body: JSON.stringify({ channels, testType, mode: personal ? "monitoring" : "notifications", targetConnectorId })
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok || !payload.ok) throw new Error(payload.error || "Could not queue the browser check.");
@@ -817,15 +853,18 @@ export default function DetectorPage({ session }) {
   }
 
   function toggleScanChannel(channel) {
+    setManualScope(true);
     if (channel === "all") {
       setScanChannels([]);
       return;
     }
-    setScanChannels((current) =>
-      current.includes(channel)
-        ? current.filter((item) => item !== channel)
-        : [...current, channel]
-    );
+    if (autoScope) return setScanChannels([channel]);
+    if (monitoring?.primaryId && manualChannels.length === 1 && manualChannels[0] === channel) {
+      setManualScope(false);
+      return;
+    }
+    setScanChannels(current => current.includes(channel)
+      ? current.filter(item => item !== channel) : [...current, channel]);
   }
 
   async function ignoreRun(run) {
@@ -1009,7 +1048,7 @@ export default function DetectorPage({ session }) {
         });
       }
       const read = await refresh();
-      if (payload.conflict || read.runs?.some((item) => item.testRunId === run.testRunId && item.queueStatus === "action_conflict")) {
+      if (payload.conflict || read.runs?.some((item) => item.queueStatus === "action_conflict" && reviewKey(item) === reviewKey(run))) {
         setNotice("The saved decision still conflicts with the recorded result.");
       } else if (payload.duplicate) {
         setNotice("This decision was already recorded.");
@@ -1103,20 +1142,23 @@ export default function DetectorPage({ session }) {
     if (viewChannel !== "all" && !channels.includes(viewChannel)) setViewChannel("all");
   }, [channels, viewChannel]);
 
+  const today = istanbulDay(clock);
+  const activeTests = useMemo(() => scopedTests(runs), [runs]);
+  const scopedRuns = useMemo(() => viewChannel === "all" && viewType === "all"
+    ? activeTests
+    : scopedTests(runs, { channel: viewChannel, testType: viewType }),
+  [runs, activeTests, viewChannel, viewType]);
   const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return runs.filter((run) => {
-      const runChannel = displayChannel(run);
-      if (viewChannel !== "all" && runChannel !== viewChannel) return false;
-      if (!matchesDetectorScope(run, viewType, resultFilter, matchesResultFilter)) return false;
-      if (finishWindow !== "all" && !matchesFinishWindow(run, finishWindow)) return false;
+    return scopedRuns.filter((run) => {
+      if (!matchesQueueView(run, resultFilter, today)) return false;
+      if (!matchesFinishWindow(run, finishWindow, today)) return false;
       if (retestFilter === "only" && !run.possibleRetest) return false;
       if (retestFilter === "hide" && run.possibleRetest) return false;
-      if (advancedStatus !== "all" && statusKey(run) !== advancedStatus) return false;
-      if (!matchesDetectorSearch(run, runChannel, query)) return false;
+      if (advancedStatus !== "all" && queueSection(run, today) !== advancedStatus) return false;
+      if (!matchesDetectorSearch(run, displayChannel(run), search)) return false;
       return true;
     });
-  }, [runs, viewChannel, viewType, resultFilter, finishWindow, retestFilter, advancedStatus, search]);
+  }, [scopedRuns, resultFilter, finishWindow, today, retestFilter, advancedStatus, search]);
   const activeViewFilterCount = [
     viewChannel !== "all",
     viewType !== "all",
@@ -1126,15 +1168,12 @@ export default function DetectorPage({ session }) {
     advancedStatus !== "all",
     Boolean(search.trim())
   ].filter(Boolean).length;
-  const channelScopedRuns = viewChannel === "all"
-    ? runs
-    : runs.filter((run) => displayChannel(run) === viewChannel);
-  const allActionableRuns = runs.filter((run) => isActionableQueueStatus(run.queueStatus));
+  const allActionableRuns = activeTests.filter((run) => isActionableQueueStatus(run.queueStatus));
   const selectedChannelHasNoActionableWork =
     viewChannel !== "all" &&
     resultFilter === "actionable" &&
     activeViewFilterCount === 1 &&
-    !channelScopedRuns.some((run) => isActionableQueueStatus(run.queueStatus));
+    !scopedRuns.some((run) => isActionableQueueStatus(run.queueStatus));
   const selectedChannelResolved = viewChannel === "all"
     ? null
     : recentResolved.channels?.[viewChannel] || null;
@@ -1151,8 +1190,8 @@ export default function DetectorPage({ session }) {
   }
 
   const grouped = useMemo(
-    () => groupRuns(filtered, { groupOtherChannels: viewChannel === "all" }),
-    [filtered, viewChannel]
+    () => groupRuns(filtered, { groupOtherChannels: viewChannel === "all", today }),
+    [filtered, viewChannel, today]
   );
   const primaryScanChannels = channels.filter((item) => item === "all" || isPrimaryScanChannel(item));
   const extraScanChannels = channels.filter((item) => item !== "all" && !isPrimaryScanChannel(item));
@@ -1171,7 +1210,7 @@ export default function DetectorPage({ session }) {
           <header className="detector-command-header">
             <div className="detector-heading">
               <h2>Finish inbox</h2>
-              <span className="inbox-subtitle">{firstLoad ? "Loading queue" : !lastRead ? "Queue unavailable" : countNewToday(runs) + " finished today · " + runs.length + " active"}</span>
+              <span className="inbox-subtitle">{firstLoad ? "Loading queue" : !lastRead ? "Queue unavailable" : activeTests.length + " active overall · " + countNewToday(activeTests, today) + " finished today and pending (Istanbul)"}</span>
             </div>
             <div className="detector-command-meta">
               <DetectorHealthIndicators
@@ -1194,8 +1233,11 @@ export default function DetectorPage({ session }) {
               <span className="filter-label">Scan channels</span>
               <div className="command-channel-row">
                 <div className="scan-channel-chips" aria-label="Scan channels">
+                  {monitoring?.primaryId && <button type="button" aria-pressed={autoScope} disabled={scanBusy}
+                    title="Primary channel and open Studio tabs" className={autoScope ? "active" : ""}
+                    onClick={() => setManualScope(false)}>Auto</button>}
                   {primaryScanChannels.map((item) => {
-                    const active = item === "all" ? scanChannels.length === 0 : scanChannels.includes(item);
+                    const active = item === "all" ? !autoScope && scanChannels.length === 0 : scanChannels.includes(item);
                     return <button key={item} type="button" aria-pressed={active} disabled={scanBusy} className={active ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>
                       {item === "all" ? "All" : <>
                         <ChannelAvatar channel={item} logoUrl={logos[item] || runs.find(r => displayChannel(r) === item && r.youtubeChannelThumbnailUrl)?.youtubeChannelThumbnailUrl} />
@@ -1227,7 +1269,7 @@ export default function DetectorPage({ session }) {
                 {stoppingScan ? "Stopping safely" : "Stop check"}
               </button>
             ) : (
-              <button className="primary-button primary-check-button" title={scanScopeSummary(scanChannels, scanType)} disabled={firstLoad} onClick={() => checkForFinishedTests()}>
+              <button className="primary-button primary-check-button" title={scanScopeSummary(scanChannels, scanType)} disabled={firstLoad || (autoScope && monitoring.missingPrimary)} onClick={() => checkForFinishedTests()}>
                 <BellRing size={18} />
                 Check now
               </button>
@@ -1236,6 +1278,9 @@ export default function DetectorPage({ session }) {
             </div>
           </div>
           <div className="command-footer">
+            {autoScope && (monitoring.scopeError || monitoring.missingPrimary) && <div className="sync-delay" role="alert">
+              {monitoring.scopeError || "Primary channel removed."} <a href="/extension">Check channels</a> or select a channel manually.
+            </div>}
             <StudioPulse devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
               channels={coveredChannels} type={scanType} />
             {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
@@ -1248,8 +1293,9 @@ export default function DetectorPage({ session }) {
         {scanning ? <ScanProgress scan={lastScan} lastSuccessfulScan={lastSuccessfulScan} progress={scanProgress} scanning stopping={stoppingScan} /> : null}
 
         <section className="review-queue-panel">
-          <ReviewMetrics channel={viewChannel} runs={channelScopedRuns} selected={resultFilter} loading={loading && !runs.length}
-            select={filter => { clearViewFilters(); setViewChannel(viewChannel); setResultFilter(filter); }} />
+          <ReviewMetrics channel={viewChannel} testType={viewType} runs={scopedRuns} today={today} matchesView={matchesQueueView}
+            selected={resultFilter} loading={loading && !runs.length}
+            select={filter => { clearViewFilters(); setViewChannel(viewChannel); setViewType(viewType); setResultFilter(filter); }} />
           <QueueTrustState operation={checkOperation} scan={lastSuccessfulScan || lastScan} recentPassiveStudioData={recentPassiveStudioData} />
 
         <section className="filters" aria-label="View filters">
@@ -1291,6 +1337,7 @@ export default function DetectorPage({ session }) {
               <option value="confirmed">Confirmed finished</option>
               <option value="observed">Applied change observed</option>
               <option value="past_due_check">Needs manual check</option>
+              <option value="historical_manual">Historical manual ({HISTORICAL_MANUAL_DAYS}d+)</option>
               <option value="watching">Watching</option>
               <option value="uncovered">Needs signal</option>
               <option value="missing_data">Cannot determine</option>
@@ -1300,13 +1347,13 @@ export default function DetectorPage({ session }) {
             </select>
           </label>
           <label>
-            Signal time
+            Signal time (Istanbul)
             <select value={finishWindow} onChange={(event) => setFinishWindow(event.target.value)}>
               <option value="all">Any time</option>
               <option value="7">Last 7 days</option>
               <option value="14">Last 14 days</option>
               <option value="30">Last 30 days</option>
-              <option value="older">Older than 30 days</option>
+              <option value="older">30+ days ago</option>
               <option value="missing">Missing date</option>
             </select>
           </label>
@@ -1361,7 +1408,7 @@ export default function DetectorPage({ session }) {
           </div>
           <div className="queue-filter-feedback" role="status">
             <span>
-              <strong>{filtered.length}</strong> of {channelScopedRuns.length} {viewChannel === "all" ? "active" : viewChannel} tests shown
+              <strong>{filtered.length}</strong> of {scopedRuns.length} tests shown · Totals and review: {viewChannel === "all" ? "all channels" : viewChannel}, {viewType === "all" ? "all types" : viewType}
             </span>
             {activeViewFilterCount ? (
               <button className="quiet-button compact-button" type="button" onClick={clearViewFilters}>
@@ -1418,7 +1465,7 @@ export default function DetectorPage({ session }) {
               {selectedChannelHasNoActionableWork
                 ? selectedChannelResolved?.count
                   ? `${selectedChannelResolved.count} ${viewChannel} finish signal${selectedChannelResolved.count === 1 ? " was" : "s were"} already completed in the sheet or handled by the team during the last ${recentResolved.days} days. ${allActionableRuns.length} tests still need action in other channels.`
-                  : `${allActionableRuns.length} tests are ready in other channels. ${channelScopedRuns.length} ${viewChannel} tests remain monitored.`
+                  : `${allActionableRuns.length} tests are ready in other channels. ${scopedRuns.length} ${viewChannel} tests remain active.`
                 : activeViewFilterCount
                   ? "Reset the view filters to return to the active queue."
                   : "Run a scan or check History for completed work."}
@@ -1429,7 +1476,7 @@ export default function DetectorPage({ session }) {
                   Show all ready tests
                 </button>
                 <button className="secondary-button compact-button" type="button" onClick={() => setResultFilter("all")}>
-                  Show {viewChannel} monitoring
+                  Show all {viewChannel} tests
                 </button>
                 {selectedChannelResolved?.count ? (
                   <a className="secondary-button compact-button" href="/history">
@@ -1453,6 +1500,7 @@ export default function DetectorPage({ session }) {
         {detectorView === "board" ? (
           <ChannelBoard
             runs={filtered}
+            today={today}
             connectorConfig={connectorConfig}
             connectorStatus={connectorStatus}
             onDetails={setSelected}
@@ -1609,16 +1657,6 @@ function UnifiedCheckStatus({ operation, recentPassiveStudioData = false }) {
   );
 }
 
-function countNewToday(runs) {
-  const today = new Date().toLocaleDateString();
-  return runs.filter((run) => {
-    const value = run.finishEventOccurredAt || run.finishDate;
-    if (!value || !["confirmed_finished", "action_conflict"].includes(run.queueStatus)) return false;
-    const date = new Date(value);
-    return !Number.isNaN(date.getTime()) && date.toLocaleDateString() === today;
-  }).length;
-}
-
 function scanScopeSummary(channels, testType) {
   const channelText = channels.length ? channels.join(", ") : "All channels";
   const typeText = testType === "all" ? "all tests" : `${testType} tests`;
@@ -1640,11 +1678,15 @@ function ScanProgress({ scan, lastSuccessfulScan, progress, scanning, stopping =
   const counts = progress?.counts || {};
   const steps = progress?.steps || [];
   const countItems = [
-    ["Title rows", counts.titleRows],
-    ["Thumbnail rows", counts.thumbnailRows],
+    ["Title rows read", counts.titleRows],
+    ["Thumbnail rows read", counts.thumbnailRows],
     ["Skipped by filter", counts.filteredRows],
-    ["Previews", counts.thumbnailPreviews],
-    ["YouTube rows", counts.enrichedRows],
+    ["Variant images read", counts.thumbnailPreviews],
+    ["Complete thumbnail sets", counts.thumbnailSets],
+    ["Missing sets", counts.thumbnailMissingSets],
+    ["Compared", counts.thumbnailCompared],
+    ["In scope", counts.enrichedRows],
+    ["Saved", counts.savedRows],
     ["Signals", counts.appliedSignals]
   ].filter(([, value]) => Number.isFinite(Number(value)) && Number(value) > 0);
   const timingItems = Object.entries(counts.timings || {})
@@ -2147,6 +2189,7 @@ function eventSourceLabel(source) {
 
 function ChannelBoard({
   runs,
+  today,
   connectorConfig,
   connectorStatus,
   onDetails,
@@ -2170,6 +2213,7 @@ function ChannelBoard({
         <BoardLane
           key={lane.channel}
           lane={lane}
+          today={today}
           connectorConfig={connectorConfig}
           connectorStatus={connectorStatus}
           onDetails={onDetails}
@@ -2191,6 +2235,7 @@ function ChannelBoard({
 
 function BoardLane({
   lane,
+  today,
   connectorConfig,
   connectorStatus,
   onDetails,
@@ -2209,7 +2254,8 @@ function BoardLane({
   const readyCount = lane.runs.filter((run) =>
     isActionableQueueStatus(run.queueStatus)
   ).length;
-  const manualCount = lane.runs.filter((run) => run.queueStatus === "past_due_check").length;
+  const historical = new Set(lane.runs.filter(run => manualCheckView(run, today) === "historical_manual"));
+  const manualCount = lane.runs.filter(run => run.queueStatus === "past_due_check").length - historical.size;
   return (
     <section
       className={`board-lane${collapsed ? " collapsed" : ""}`}
@@ -2227,6 +2273,7 @@ function BoardLane({
         <div className="board-lane-metrics">
           <span><strong>{readyCount}</strong> ready</span>
           <span><strong>{manualCount}</strong> manual</span>
+          {historical.size > 0 && <span><strong>{historical.size}</strong> manual {HISTORICAL_MANUAL_DAYS}d+</span>}
         </div>
         <div className="board-lane-actions">
           <button className="secondary-button" type="button" onClick={() => onScanChannel([...new Set(lane.runs.map(displayChannel).filter(Boolean))])} disabled={scanning}>
@@ -2240,6 +2287,7 @@ function BoardLane({
           {lane.runs.map((run) => (
             <BoardCard
               run={run}
+              historical={historical.has(run)}
               key={run.testRunId}
               onDetails={onDetails}
               onDone={onDone}
@@ -2256,7 +2304,7 @@ function BoardLane({
   );
 }
 
-function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving, opened, onStudioOpen }) {
+function BoardCard({ run, historical, onDetails, onDone, onQuickAction, onIgnore, quickSaving, opened, onStudioOpen }) {
   const result = cardResult(run);
   const quickActions = quickActionOptions(run);
   const TypeIcon = run.testType === "thumbnail" ? Image : run.testType === "title" ? Type : CircleHelp;
@@ -2278,7 +2326,9 @@ function BoardCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSavin
               <TypeIcon size={14} />
               {run.testType === "unknown" ? "Type unknown" : titleCase(run.testType)}
             </span>
-            <span className={`result-pill ${result.tone}`}>{result.label}</span>
+            <span className={`result-pill ${result.tone}`}>
+              {historical && result.key === "past_due_check" ? `Manual ${HISTORICAL_MANUAL_DAYS}d+` : result.label}
+            </span>
           </div>
           <h4>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
           <p>{outcomeLabel(run)}</p>
@@ -2530,23 +2580,14 @@ function CardVisual({ run, result }) {
 
   const thumbnailKeys = ["A", "B", "C"].filter((key) => run.thumbnailPreviews?.[key]);
   if (run.testType === "thumbnail" && thumbnailKeys.length) {
-    const primaryKeys = ["A", "B"].filter((key) => run.thumbnailPreviews?.[key]);
-    const fallbackKeys = thumbnailKeys
-      .filter((key) => !primaryKeys.includes(key))
-      .slice(0, Math.max(0, 2 - primaryKeys.length));
-    const shownKeys = [...primaryKeys, ...fallbackKeys];
-    const extraKeys = thumbnailKeys.filter((key) => !shownKeys.includes(key));
     return (
-      <div className={`card-visual thumbnail-visual-grid count-${shownKeys.length}`}>
-        {shownKeys.map((key) => (
+      <div className={`card-visual thumbnail-visual-grid count-${thumbnailKeys.length}`}>
+        {thumbnailKeys.map((key) => (
           <figure className={`option-${key.toLowerCase()}`} key={key}>
-            <img src={run.thumbnailPreviews[key]} alt="" />
+            <img src={run.thumbnailPreviews[key]} alt={`Thumbnail ${key}`} loading="lazy" />
             <figcaption>{key}</figcaption>
           </figure>
         ))}
-        {extraKeys.length ? (
-          <span className="thumbnail-extra">+ {extraKeys.join("/")} available</span>
-        ) : null}
       </div>
     );
   }
@@ -2555,7 +2596,7 @@ function CardVisual({ run, result }) {
     return (
       <div className="card-visual has-image">
         <img src={run.currentYoutubeThumbnailUrl} alt="" />
-        <span>Current YouTube thumbnail</span>
+        <span>{run.testType === "thumbnail" ? "Current only · variants unavailable" : "Current YouTube thumbnail"}</span>
       </div>
     );
   }
@@ -2646,7 +2687,14 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
       ) : null}
       <section className="drawer-section">
         <h3>Options</h3>
-        {Object.entries(run.options || {}).length ? (
+        {run.testType === "thumbnail" && Object.keys(run.thumbnailPreviews || {}).length ? (
+          ["A","B","C"].filter(key => run.thumbnailPreviews[key]).map(key => (
+            <div className="option-row" key={key}>
+              <strong>{key}</strong>
+              <img className="current-thumb" src={run.thumbnailPreviews[key]} alt={`Thumbnail ${key}`} />
+            </div>
+          ))
+        ) : Object.entries(run.options || {}).length ? (
           Object.entries(run.options).map(([key, value]) => (
             <div className="option-row" key={key}>
               <strong>{key}</strong>
@@ -2654,7 +2702,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
             </div>
           ))
         ) : (
-          <p className="muted">No text options in the sheet row.</p>
+          <p className="muted">{run.testType === "thumbnail" ? "Test images unavailable. The current YouTube thumbnail is shown separately." : "No text options in the sheet row."}</p>
         )}
       </section>
       <section className="drawer-section">
@@ -2859,7 +2907,7 @@ function ChannelAvatar({ channel, logoUrl, size = "small" }) {
   return <span className={`channel-avatar fallback ${size}`}>{channelInitials(label)}</span>;
 }
 
-function groupRuns(runs, { groupOtherChannels = false } = {}) {
+function groupRuns(runs, { groupOtherChannels = false, today } = {}) {
   const map = new Map();
   for (const run of runs) {
     const channel = displayChannel(run) || "Unknown channel";
@@ -2879,7 +2927,7 @@ function groupRuns(runs, { groupOtherChannels = false } = {}) {
     if (!group.channelLogoUrl && groupKey !== OTHER_CHANNELS_LABEL && run.youtubeChannelThumbnailUrl) {
       group.channelLogoUrl = run.youtubeChannelThumbnailUrl;
     }
-    const key = statusKey(run);
+    const key = queueSection(run, today);
     group.sections[key] ||= [];
     group.sections[key].push(run);
   }
@@ -2968,8 +3016,8 @@ function runSortTime(run) {
 }
 
 function displayChannel(runOrChannel) {
-  const raw = typeof runOrChannel === "string" ? runOrChannel : runOrChannel?.channel;
-  return canonicalChannelName(raw) || raw || "";
+  if (typeof runOrChannel === "string") return canonicalChannelName(runOrChannel);
+  return runOrChannel ? reviewChannel(runOrChannel) : "";
 }
 
 function isPriorityChannel(channel) {
@@ -2992,15 +3040,29 @@ function statusKey(run) {
   return run.queueStatus || run.status || "needs_review";
 }
 
+function queueSection(run, today) {
+  return manualCheckView(run, today) || statusKey(run);
+}
+
+function matchesQueueView(run, filter, today) {
+  if (filter === "past_due_check" || filter === "historical_manual") {
+    return manualCheckView(run, today) === filter;
+  }
+  return matchesDetectorScope(run, "all", filter, matchesResultFilter);
+}
+
 function matchesResultFilter(run, filter) {
   if (filter === "actionable") {
     return isActionableQueueStatus(run.queueStatus);
   }
   if (filter === "disputed") return run.evidenceDisputed;
+  if (filter === "unknown_result") {
+    return !run.evidenceDisputed && canonicalResultCard(run).key === "unknown_result" &&
+      (run.unregistered || run.queueStatus === "confirmed_finished" || cardResult(run).key === "unknown_result");
+  }
   if (filter === "action_conflict") return run.queueStatus === "action_conflict";
   if (filter === "confirmed") return run.queueStatus === "confirmed_finished";
   if (filter === "observed") return run.queueStatus === "applied_change_observed";
-  if (filter === "past_due_check") return run.queueStatus === "past_due_check";
   if (filter === "watching") return run.queueStatus === "watching";
   if (filter === "uncovered") return run.queueStatus === "uncovered";
   return cardResult(run).key === filter;
@@ -3049,6 +3111,7 @@ function outcomeLabel(run) {
   if (run.evidenceDisputed) return "Studio reported different results for this test. Verify the outcome before deciding.";
   if (run.queueStatus === "action_conflict") return `Saved: ${run.latestAction || "unknown"}. ${resultSource(run) || "Recorded result"}: ${sheetResultText(run)}. Resolve before closing.`;
   if (run.unregistered) return "Studio finish without a unique test match.";
+  if (run.uncertainVideo) return "Studio reported a finish, but the video match is uncertain.";
   if (isAppManagedRun(run)) return run.testType === "unknown" ? "Studio did not specify title or thumbnail." : "Confirmed in YouTube Studio.";
   if (run.queueStatus === "confirmed_finished") {
     if (run.finishEventSource === "studio_page_status") return "Studio edit page says this test finished";
@@ -3140,7 +3203,7 @@ function cardResult(run) {
 
 function sheetResultText(run) {
   if (run.result === "winner" && run.explicitWinnerVariant) return run.explicitWinnerVariant;
-  return resultDisplayLabel(run.result);
+  return resultDisplayLabel(run.result, run);
 }
 
 function detectedOutcomeLabel(outcome) {
@@ -3170,19 +3233,11 @@ function canonicalResultCard(run) {
       tone: source ? "success" : "neutral"
     };
   }
-  if (run.result === "performed_same") {
+  if (run.result === "performed_same" || run.result === "inconclusive") {
     return {
       key: "no_clear",
-      label: "Performed similarly",
+      label: resultDisplayLabel(run.result, run),
       value: basis,
-      tone: "warning"
-    };
-  }
-  if (run.result === "inconclusive") {
-    return {
-      key: "no_clear",
-      label: "Inconclusive",
-      value: noClearReasonLabel(run),
       tone: "warning"
     };
   }
@@ -3200,30 +3255,8 @@ function canonicalResultCard(run) {
   };
 }
 
-function noClearReasonLabel(run) {
-  if (run.inconclusiveReason === "insufficient_views") return "Not enough views";
-  if (run.result === "performed_same") return "Similar performance";
-  const text = [
-    run.finishEventText,
-    run.winnerReason,
-    run.suggestedWinner,
-    run.detectedOutcome,
-    run.finishEventOutcome
-  ].filter(Boolean).join(" ").toLowerCase();
-  if (text.includes("not enough views")) return "Not enough views";
-  if (text.includes("not enough impressions")) return "Not enough impressions";
-  if (text.includes("not enough data")) return "Not enough data";
-  if (text.includes("not enough traffic")) return "Not enough traffic";
-  if (text.includes("similar performance") || text.includes("performed well for all")) return "Similar performance";
-  if (text.includes("no winner") || text.includes("no clear") || text.includes("inconclusive")) return "No winner";
-  return "No clear result";
-}
-
 function quickActionOptions(run) {
-  const available = Object.keys(run.options || {}).filter((key) => ["A", "B", "C"].includes(key));
-  const base = available.length ? available : ["A", "B"];
-  const options = base.includes("C") ? ["A", "B", "C"] : ["A", "B"];
-  return [...options, "NO_CLEAR"];
+  return [...reviewVariants(run), "NO_CLEAR"];
 }
 
 function quickActionLabel(action) {
@@ -3260,16 +3293,6 @@ function isRecommendedQuickAction(result, action) {
   if (result?.key === "no_clear") return action === "NO_CLEAR";
   if (result?.key !== "winner") return false;
   return result.label?.endsWith(` ${action}`);
-}
-
-function matchesFinishWindow(run, windowValue) {
-  const signalDate = dateOnlyText(run.finishEventOccurredAt || run.finishEventAt) || run.effectiveFinishDate;
-  if (windowValue === "missing") return !signalDate;
-  if (!signalDate) return false;
-  const days = daysSince(signalDate);
-  if (!Number.isFinite(days)) return false;
-  if (windowValue === "older") return days > 30;
-  return days >= 0 && days <= Number(windowValue);
 }
 
 function isStaleRunningScan(scan) {
@@ -3366,11 +3389,6 @@ function formatSuggestion(suggestion) {
   if (!suggestion) return "";
   const row = suggestion.rowNumber ? `row ${suggestion.rowNumber}` : "sheet row";
   return `${suggestion.channel || "Unknown"} · ${titleCase(suggestion.testType || "test")} · ${row}`;
-}
-
-function dateOnlyText(value) {
-  if (!value) return "";
-  return String(value).slice(0, 10);
 }
 
 function latestExtensionScanReceipt(items = []) {
@@ -3532,14 +3550,6 @@ function normalizeText(value) {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
-}
-
-function daysSince(dateText) {
-  const date = new Date(`${dateText}T00:00:00`);
-  if (Number.isNaN(date.valueOf())) return NaN;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return Math.floor((today - date) / 86400000);
 }
 
 function channelHue(value) {
