@@ -196,6 +196,15 @@ test("independent verification starts once, never writes finish events and stops
   assert.equal((await getStudioAudit()).state,"complete");
   await db.exec("TRUNCATE studio_audit_reads,studio_audit_window");
 });
+test("cold start repairs a missing release table despite an installed schema marker", async () => {
+  await repo.lastScanRun();
+  const { getStudioAudit } = await import("../lib/studio-audit.js");
+  await db.exec("DROP TABLE studio_audit_releases");
+  const cold = await import("../lib/db.js?missing-audit-release");
+  await cold.ensureSchema();
+  assert.equal((await sql`SELECT count(*)::integer AS n FROM studio_audit_releases`)[0].n, 0);
+  assert.ok((await getStudioAudit()).state);
+});
 test("schema startup leaves a live scan intact and activity reads never claim it",async()=>{
   await repo.lastScanRun();
   await db.exec(`

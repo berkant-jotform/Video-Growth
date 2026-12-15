@@ -20,7 +20,9 @@ Package SHA-256: 39a25d9b31d501f2512f969afa6dfe905348a92cf184c3da8832ff603924e98
   Kept 28 missing source records for review and one ambiguous yearless record unchanged.
 - Historical preview: no proven automatic redirect or detach. No production repair IDs.
   Isolated repair tests exercise restore, stale plan, conflicting late edits and reversal.
-- npm test: 619 passed, zero skipped. npm run build and git diff --check passed.
+- Upgrade check: an existing finish-cases marker did not guarantee the release audit table
+  existed. Cold startup now verifies the table and repairs it even with a current marker.
+- npm test with Chrome fixtures: 620 passed, zero skipped. npm run build and git diff --check passed.
   Mocked Chrome checks: 1024/1280/1440/1920 widths, Classic and Board, long titles,
   Activity, correction drawer, scoped review, full refresh request, History search.
 - These counts describe a snapshot. They are never product constants.
