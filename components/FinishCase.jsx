@@ -1,41 +1,59 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { CheckCheck, CircleHelp, Clock3, ExternalLink, Info, Pencil, Plus, Search } from "lucide-react";
+import { Check, CheckCheck, CircleHelp, Clock3, ExternalLink, Info, Pencil, Plus, Search } from "lucide-react";
 import { CASE_ACTIONS, caseCorrection, caseOwner, eligibleAttempts } from "@/lib/case-review.mjs";
 import { reviewChannel, reviewResultLabel, reviewType } from "@/lib/review-session.mjs";
 import { studioDestination } from "@/lib/studio-url.mjs";
 
-const choices = [["already_handled", CheckCheck], ["new_test", Plus], ["still_running", Clock3]];
+const choices = [
+  ["already_handled", CheckCheck, "Dismiss this signal and keep past decisions."],
+  ["new_test", Plus, "Confirm a separate finish. Choose its result next."],
+  ["still_running", Clock3, "Dismiss this signal without closing the test."]
+];
 const verification = {
   pending: "Verifying", verified: "Verified", unresolved: "Unresolved", unavailable: "Verification unavailable"
 };
 
-export function CaseFacts({ run }) {
+export function CaseFacts({ run, compact = false }) {
   const confirmed = run.queueStatus !== "possible_finish" && run.firstConfirmedAt;
   const stamp = confirmed || run.firstObservedAt || run.finishEventAt;
+  const shared = run.queueStatus === "possible_finish" && run.candidateRanges?.length > 1 &&
+    studioDestination(run).includes("/video/");
   return <div className="fc-facts">
-    <span>{verification[run.verificationStatus] || (confirmed ? "Confirmed finish" : "Unverified")}
-      {Number.isFinite(Date.parse(stamp)) && <time dateTime={stamp}> · {confirmed ? "Confirmed" : "First seen"} {new Date(stamp).toLocaleString(undefined,
-        { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time>}
-    </span>
-    <p>{run.caseReason || (run.queueStatus === "possible_finish"
+    <p>{shared ? `${run.candidateRanges.length} tests on this video could match.` : run.caseReason || (run.queueStatus === "possible_finish"
       ? "The finish has not been matched to a unique test." : run.signalResolution?.reason || "Finish confirmed.")}</p>
+    <span>
+      {run.verificationStatus === "pending" || !compact ? <strong>{verification[run.verificationStatus] || (confirmed ? "Confirmed finish" : "Unverified")}</strong> : null}
+      {Number.isFinite(Date.parse(stamp)) && <time dateTime={stamp}>{confirmed ? "Confirmed" : "First seen"} {new Date(stamp).toLocaleString("en-US",
+        { month: "short", day: "numeric", year: "numeric", timeZone: "Europe/Istanbul" })}</time>}
+    </span>
   </div>;
 }
 
-export function PossibleCard({ run, onDetails, onResolve, busy, board }) {
+export function PossibleCard({ run, onDetails, onResolve, busy, board, opened, onStudioOpen }) {
   const destination = studioDestination(run);
+  const video = destination.includes("/video/");
+  const type = reviewType(run);
+  const image = video && (run.currentYoutubeThumbnailUrl || run.inspectionThumbnailUrl);
   return <article className={`fc-card ${board ? "fc-board" : ""}`} data-case-id={run.caseId}>
-    <div className="fc-badges">
-      <strong><CircleHelp size={15}/>{reviewResultLabel(run)}</strong>
-      <span>{reviewType(run)} · {reviewChannel(run)}</span>
+    <div className="fc-summary">
+      <div className="fc-badges">
+        <strong><CircleHelp size={15}/>{reviewResultLabel(run)}</strong>
+        <span>{reviewChannel(run)}{type === "unknown" ? "" : type === "title" ? " · Title test" : " · Thumbnail test"}</span>
+      </div>
+      <div className="fc-video">
+        {image && <img src={image} alt="" loading="lazy" onError={e => { e.currentTarget.hidden = true; }}/>}
+        <div>
+          <h4>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Unidentified Studio signal"}</h4>
+          <CaseFacts run={run} compact/>
+        </div>
+      </div>
     </div>
-    <h4>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Unidentified Studio signal"}</h4>
-    <CaseFacts run={run}/>
     <div className="fc-tools">
-      <a href={destination} target="_blank" rel="noreferrer" className="studio-button">
-        <ExternalLink size={16}/>{destination.includes("/video/") ? "Open Studio" :
+      <a href={destination} target="_blank" rel="noreferrer" className={`studio-button${opened ? " opened" : ""}`}
+        onClick={() => onStudioOpen?.(run)}>
+        {opened ? <Check size={16}/> : <ExternalLink size={16}/>}{video ? opened ? "Reopen Studio" : "Open Studio" :
           destination.includes("/channel/") ? "Open channel" : "Studio home"}
       </a>
       <button type="button" onClick={() => onDetails(run)} disabled={busy}><Info size={15}/>Review details</button>
@@ -67,11 +85,12 @@ export function CaseControls({ run, busy, onResolve, compact = false }) {
     }
   }
   return <div className="fc-controls">
-    {!editing && run.queueStatus === "possible_finish" && <div className="fc-actions">
-      {choices.map(([action, Icon]) => <button key={action} type="button" disabled={disabled}
-        title={action === "new_test" ? "Confirm a separate test. Record its outcome separately." : CASE_ACTIONS[action]}
+    {!editing && run.queueStatus === "possible_finish" && <div role="group" aria-label="Resolve this signal" className={`fc-actions${compact ? "" : " fc-expanded"}`}>
+      {choices.map(([action, Icon, hint]) => <button key={action} type="button" disabled={disabled}
+        data-choice={action} title={hint}
         onClick={() => submit(action)}>
-        <Icon size={14}/>{saving === action ? "Saving..." : CASE_ACTIONS[action]}
+        <Icon size={compact ? 15 : 18}/><span>{saving === action ? "Saving..." : CASE_ACTIONS[action]}
+          {!compact && <small>{hint}</small>}</span>
       </button>)}
     </div>}
     {!compact && <>

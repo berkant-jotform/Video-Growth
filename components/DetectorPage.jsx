@@ -2326,7 +2326,8 @@ function BoardLane({
       {collapsed ? null : (
         <div className="board-card-list">
           {lane.runs.map((run) => run.queueStatus === "possible_finish" ? (
-            <PossibleCard board key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}/>
+            <PossibleCard board key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}
+                opened={openedStudioRuns.has(run.testRunId)} onStudioOpen={onStudioOpen}/>
           ) : (
             <BoardCard
               run={run}
@@ -2480,7 +2481,8 @@ function ChannelGroup({
             </div>
             <div className="card-grid">
               {runs.map((run) => run.queueStatus === "possible_finish" ? (
-                <PossibleCard key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}/>
+                <PossibleCard key={reviewKey(run)} run={run} onDetails={onDetails} busy={Boolean(quickSaving)} onResolve={onResolve}
+                opened={openedStudioRuns.has(run.testRunId)} onStudioOpen={onStudioOpen}/>
               ) : (
                 <TestCard
                   run={run}
@@ -2690,13 +2692,13 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
       </>}
       <FinishEvidence run={run} />
       <div className="detail-grid">
-        <Info label="Video ID" value={run.videoId || "Missing"} />
+        <Info label="Video ID" value={destination.includes("/video/") ? run.videoId || run.verificationVideoId : "Not identified"} />
         {run.duplicateCount ? <Info label="Merged copies" value={`${run.duplicateCount + 1} equivalent sheet rows`} /> : null}
         <Info label="Test type" value={titleCase(run.testType || "unknown")} />
-        <Info label="Test lasted" value={testDurationLabel(run)} />
-        <Info label="Extension" value={run.connectorCovered ? `Watching${run.connectorActorName ? ` by ${run.connectorActorName}` : ""}` : "Not watching"} />
+        {!possible && <Info label="Test lasted" value={testDurationLabel(run)} />}
+        {!run.notificationOnly && <Info label="Extension" value={run.connectorCovered ? `Watching${run.connectorActorName ? ` by ${run.connectorActorName}` : ""}` : "Not watching"} />}
       </div>
-      {run.unregistered || run.signalResolution?.suggestions?.length ? (
+      {!possible && (run.unregistered || run.signalResolution?.suggestions?.length) ? (
         <section className="drawer-section">
           <h3>Sheet Match</h3>
           {!possible && <p className="muted">{run.signalResolution?.reason || "No matching A/B sheet row found."}</p>}
@@ -2737,7 +2739,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
           ) : null}
         </section>
       ) : null}
-      <section className="drawer-section">
+      {!possible && <><section className="drawer-section">
         <h3>Options</h3>
         {run.testType === "thumbnail" && Object.keys(run.thumbnailPreviews || {}).length ? (
           ["A","B","C"].filter(key => run.thumbnailPreviews[key]).map(key => (
@@ -2773,6 +2775,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
           <img className="current-thumb" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
         ) : null}
       </section>
+      </>}
       {!possible && run.troubles?.length ? (
         <section className="drawer-section">
           <h3>Source Issues</h3>

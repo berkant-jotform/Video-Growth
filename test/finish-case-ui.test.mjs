@@ -149,6 +149,12 @@ test("both possible cards render case controls and never link a guessed video", 
       assert.ok(card.includes(`href="https://studio.youtube.com/video/${verificationVideoId}/edit"`));
       assert.match(card, /Open Studio/);
       assert.match(card, /Possible finish/);
+      const opened = renderToStaticMarkup(React.createElement(PossibleCard, { board, opened: true,
+        run: { ...sameVideo, testType:"unknown", candidateRanges: [{},{}] } }));
+      assert.match(opened, /Reopen Studio/);
+      assert.match(opened, /2 tests on this video could match/);
+      assert.doesNotMatch(opened, /unknown ·/);
+      assert.match(opened, /data-choice="still_running"/);
       assert.equal(cases.caseOwner(sameVideo).videoId, "");
     }
   }

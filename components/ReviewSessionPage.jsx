@@ -386,7 +386,7 @@ export default function ReviewSessionPage({ session }) {
               </div>
               <span>{run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}</span>
               <span>{possible || run.caseReason ? "Studio signal" : run.unregistered ? "Unmatched Studio signal" : run.sourceKind === "app_registry" ? "Studio only" : "Sheet linked"}</span>
-              <strong className={`rs-result ${run.evidenceDisputed || conflict ? "rs-warning" : verified ? "rs-verified" : ""}`}>
+              <strong className={`rs-result ${possible || run.evidenceDisputed || conflict ? "rs-warning" : verified ? "rs-verified" : ""}`}>
                 {possible || run.evidenceDisputed || conflict ? <AlertTriangle size={15} /> : verified ? <CheckCircle2 size={15} /> : null}
                 {reviewResultLabel(run)}
               </strong>
@@ -394,8 +394,8 @@ export default function ReviewSessionPage({ session }) {
 
             <div className="rs-comparison" key={reviewKey(run)}>
               <section className="rs-video">
-                {run.currentYoutubeThumbnailUrl ? (
-                  <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
+                {run.currentYoutubeThumbnailUrl || (possible && run.inspectionThumbnailUrl) ? (
+                  <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl || run.inspectionThumbnailUrl} alt="Current YouTube thumbnail" />
                 ) : null}
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
                 {(possible || run.caseReason) && <CaseFacts run={run}/>}
@@ -416,6 +416,7 @@ export default function ReviewSessionPage({ session }) {
               </section>
 
               <section className="rs-choices" aria-label="Review decision">
+                {possible && <div className="rs-choices-title"><h3>Resolve this signal</h3></div>}
                 {!possible && <>
                 {run.evidenceDisputed || conflict ? (
                   <div className="rs-message rs-warning">

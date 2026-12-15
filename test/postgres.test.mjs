@@ -514,6 +514,7 @@ test("unlinked bells navigate to the shared video only when candidate tests agre
     source: "notification_row", observedAt: signal.firstObservedAt, notificationAge: "1 day ago",
     rawText: "A/B test inconclusive What is a Chatbot: Not enough views to determine a winner" };
   const candidate = { videoTitle: "What is a Chatbot", videoId: "krJaN6fP6uw", channel: signal.channel,
+    currentYoutubeThumbnailUrl: "https://i.ytimg.com/vi/krJaN6fP6uw/mqdefault.jpg",
     youtubeChannelId: event.channelId, testType: "thumbnail", testRunId: "old", testId: "old" };
   for (const videoId of [candidate.videoId, "XgdUcA-kzrc"]) {
     const run = classifyUnlinked({ ...signal, videoId: "" }, event, [candidate,
@@ -524,6 +525,7 @@ test("unlinked bells navigate to the shared video only when candidate tests agre
     const expected = videoId === candidate.videoId ? "https://studio.youtube.com/video/krJaN6fP6uw/edit" :
       `https://studio.youtube.com/channel/${event.channelId}/videos`;
     assert.equal(studioDestination(run), expected);
+    assert.equal(run.inspectionThumbnailUrl, videoId === candidate.videoId ? candidate.currentYoutubeThumbnailUrl : "");
     assert.equal(digestRows({ queue: [{ ...run, verificationStatus: "unresolved" }] })[0].studioUrl, expected);
   }
 });

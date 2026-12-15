@@ -19,10 +19,12 @@ export default function FinishEvidence({ run, compact = false }) {
         </dl>
         {run.candidateRanges?.length > 0 && <div className="fc-alternatives">
           <strong>Possible matches</strong>
-          {run.candidateRanges.map((row, index) => <p key={index}>
-            {row.testType || "Unknown type"} · {row.startDate || "Unknown start"} to {row.finishDate || "unknown end"}
-            {row.closed ? " · Previously closed" : ""}
-          </p>)}
+          {run.candidateRanges.map((row, index) => <div key={index} className="fc-attempt">
+            <b>{row.testType === "title" ? "Title" : row.testType === "thumbnail" ? "Thumbnail" : "Test"} {index + 1}</b>
+            <span>{row.startDate ? "Started " + row.startDate : "Start not recorded"}</span>
+            <span>{row.finishDate ? "Ended " + row.finishDate : "End not recorded"}</span>
+            {row.closed && <em>Previously closed</em>}
+          </div>)}
         </div>}
         {quote ? (
           <figure>
