@@ -5,10 +5,12 @@ import { studioDestination } from "@/lib/studio-url.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, RefreshCw, RotateCcw, Undo2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
+import FinishEvidence from "@/components/FinishEvidence.jsx";
+import { evidenceTiming } from "@/lib/finish-evidence.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, reviewChannel, reviewCursor,
-  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewTiming, reviewVariants
+  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants
 } from "@/lib/review-session.mjs";
 import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
@@ -353,7 +355,7 @@ export default function ReviewSessionPage({ session }) {
                 ) : null}
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
                 <dl className="rs-timing">
-                  {reviewTiming(run).map(([label, value]) => (
+                  {evidenceTiming(run).map(([label, value]) => (
                     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
                   ))}
                 </dl>
@@ -361,6 +363,7 @@ export default function ReviewSessionPage({ session }) {
                   onClick={() => setOpenedStudioRun(run.testRunId)}>
                   <ExternalLink size={16} />{openedStudioRun === run.testRunId ? "Reopen Studio" : "Open Studio"}
                 </a>
+                <FinishEvidence run={run} compact />
               </section>
 
               <section className="rs-choices" aria-label="Review decision">

@@ -1,4 +1,4 @@
-export const EXTENSION_VERSION = "2.0.0";
+export const EXTENSION_VERSION = "2.1.0";
 export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({
@@ -162,6 +162,52 @@ export function expectedChannel(channel, targets = []) {
   const ids = new Set(targets.filter(target =>
     channelKey(target?.label || target?.channel) === key).map(watcherId).filter(Boolean));
   return ids.size === 1 ? [...ids][0] : "";
+}
+
+// Independent evidence, never input to event counts or receipt verification.
+export function scanWitnesses(tabs, { scope, watcherTabs }) {
+  if (scope?.testType !== "all") return [];
+  const allowed = new Set(normalizeChannels(scope.channels).map(channel => expectedChannel(channel, watcherTabs)));
+  const selected = new Map();
+  for (const tab of tabs) {
+    const channelId = tab.expectedChannelId;
+    const witness = tab.diagnostics?.witness;
+    if (!channelId || !allowed.has(channelId) || tab.captureVerified !== true || tab.identityConflict ||
+        tab.cancelled || tab.diagnostics?.channelId !== channelId || !Array.isArray(witness?.items) ||
+        (witness.channelId !== undefined && witness.channelId !== channelId)) continue;
+    if (!selected.has(channelId)) selected.set(channelId, []);
+    selected.get(channelId).push(witness);
+  }
+  let remaining = 200;
+  return Array.from(selected, ([channelId, samples]) => {
+    const limit = Math.min(60, remaining);
+    const items = [];
+    const readable = samples.some(sample => sample.readable === true);
+    let truncated = samples.some(sample => sample.truncated === true || sample.items.length > 60);
+    for (const sample of samples) for (const item of sample.items.slice(0, 60)) {
+      if (typeof item?.text !== "string" || !item.text.trim()) {
+        truncated = true;
+        continue;
+      }
+      const age = typeof item.age === "string" ? item.age : "";
+      if (item.text.length > 700 || age.length > 80) truncated = true;
+      const row = { text: item.text.slice(0, 700), age: age.slice(0, 80) };
+      if (items.some(existing => existing.text === row.text && existing.age === row.age)) continue;
+      if (items.length < limit) items.push(row);
+      else truncated = true;
+    }
+    remaining -= items.length;
+    return { channelId, readable, truncated, items };
+  });
+}
+
+export function passiveHealth(previous, receipts) {
+  const failures = [...new Set(receipts.filter(row => !row.committed)
+    .map(row => row.expectedChannelId || "label:" + row.channel))];
+  const recovered = receipts.length > 0 && failures.length === 0;
+  const warning = !recovered && (previous?.warning === true ||
+    failures.some(key => previous?.failures?.includes(key)));
+  return { failures, warning };
 }
 
 // A receipt describes one requested channel, never a guess based on a tab title.

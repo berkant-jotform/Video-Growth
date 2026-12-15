@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, CircleStop, Clock, Copy, RefreshCw, X } from "lucide-react";
 import { DetectorDialog } from "./DetectorDialog.jsx";
+import StudioAudit, { isStudioAudit } from "./StudioAudit.jsx";
 
 const labels = {
   running:"Checking", claimed:"Starting", queued:"Waiting for browser", complete:"Complete",
@@ -53,7 +54,10 @@ function Entry({event}) {
 export default function CheckActivity({onClose,busy}) {
   const [events,setEvents] = useState(null);
   const [error,setError] = useState("");
-  const [problems,setProblems] = useState(false);
+  const [view,setView] = useState("recent");
+  const [audit,setAudit] = useState(null);
+  const verifying = view==="audit";
+  const problems = view==="issues";
   const [retry,setRetry] = useState(0);
   const [loading,setLoading] = useState(false);
   useEffect(()=>{
@@ -67,15 +71,18 @@ export default function CheckActivity({onClose,busy}) {
       setLoading(true);
       let delay=busy?5000:30000;
       try{
-        const res=await fetch("/api/scan/activity",{cache:"no-store",signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])});
+        const res=await fetch(verifying?"/api/scan/audit":"/api/scan/activity",{cache:"no-store",signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])});
         const data=await res.json();
-        if(!res.ok || !Array.isArray(data.events)) throw new Error();
+        if(!res.ok || !(verifying?isStudioAudit(data):Array.isArray(data?.events))) throw new Error();
         if(controller.signal.aborted)return;
-        setEvents(data.events);
+        if(verifying) setAudit(data);
+        else {
+          setEvents(data.events);
+          if(data.events.some(pending))delay=5000;
+        }
         setError("");
-        if(data.events.some(pending))delay=5000;
       }catch{
-        if(!controller.signal.aborted)setError("Activity could not refresh. Check your connection and sign-in.");
+        if(!controller.signal.aborted)setError((verifying?"Verification":"Activity")+" could not refresh. Check your connection and sign-in.");
       }finally{
         reading=false;
         if(!controller.signal.aborted){setLoading(false); timer=setTimeout(load,delay);}
@@ -84,26 +91,35 @@ export default function CheckActivity({onClose,busy}) {
     load();
     document.addEventListener("visibilitychange",load);
     return ()=>{controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange",load);};
-  },[busy,retry]);
-  const shown=(events || []).filter(e=>!problems || e.issues.length);
+  },[busy,retry,verifying]);
+  const shown=verifying?[]:(events || []).filter(e=>!problems || e.issues.length);
   return <DetectorDialog panel label="Check activity" onClose={onClose}>
     <section className="scan-tools-sheet activity-sheet">
       <header>
         <h2>Check activity</h2>
-        <button type="button" className="icon-button" title="Refresh activity" onClick={()=>setRetry(n=>n+1)} disabled={loading}>
+        <button type="button" className="icon-button" title={verifying?"Refresh verification":"Refresh activity"} onClick={()=>setRetry(n=>n+1)} disabled={loading}>
           <RefreshCw size={16} className={loading?"is-syncing":""}/>
         </button>
         <button type="button" className="icon-button" title="Close activity" onClick={onClose}><X size={18}/></button>
       </header>
       <div className="activity-filters">
-        <button aria-pressed={!problems} onClick={()=>setProblems(false)}>Recent checks</button>
-        <button aria-pressed={problems} onClick={()=>setProblems(true)}>Issues only</button>
+        <div className="activity-views" role="group" aria-label="Activity view">
+          {[["recent","Recent checks"],["issues","Issues only"],["audit","21-day verification"]].map(([key,label])=>
+            <button type="button" key={key} aria-pressed={view===key} onClick={()=>{
+              if(verifying !== (key==="audit")) setError("");
+              setView(key);
+            }}>{label}</button>)}
+        </div>
         <a href="/notifications">Scheduled checks</a>
       </div>
-      {error && <p role="alert">{error}</p>}
-      {!events && !error && <p role="status">Loading activity...</p>}
-      {events && !shown.length && <p role="status">{problems?"No issues in recent checks.":"No recent checks recorded."}</p>}
-      <ol>{shown.map(e=><Entry key={e.kind+e.id+e.at} event={e}/>)}</ol>
+      {error && <p role="alert">{error}{(verifying?audit:events) && " Showing the last available data."}</p>}
+      {verifying ? (
+        audit ? <StudioAudit audit={audit}/> : !error && <p role="status">Loading verification...</p>
+      ) : <>
+        {!events && !error && <p role="status">Loading activity...</p>}
+        {events && !shown.length && <p role="status">{problems?"No issues in recent checks.":"No recent checks recorded."}</p>}
+        <ol>{shown.map(e=><Entry key={e.kind+e.id+e.at} event={e}/>)}</ol>
+      </>}
     </section>
   </DetectorDialog>;
 }

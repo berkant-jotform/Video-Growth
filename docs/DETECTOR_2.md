@@ -1,6 +1,6 @@
 # Test Finish Detector 2.0
 
-Dashboard release 7.0.0 and Studio extension 2.0.0. These are separate version numbers.
+Dashboard release 7.1.0 and Studio extension 2.1.0. These are separate version numbers.
 Verify deployment through the app status version and the actual extension download, not the source version alone.
 
 ## Daily use
@@ -12,6 +12,16 @@ Verify deployment through the app status version and the actual extension downlo
 5. A sheet row may appear later. Only a compatible, unique link can carry the decision across. If multiple tests could have finished, the notification remains separate. A later retry must not close both. Use History for corrections and the immediate Undo for the last save.
 6. Open Activity for recent Studio jobs, background receipts and source refreshes. Issues only includes incomplete and interrupted checks. Copy summary includes the reference, not provider output. Older scans may lack scope and legacy browsers cannot verify coverage. A logged receipt describes the read at that time, not current coverage.
 7. With browser permission, checks initiated from the dashboard can notify you on completion while the dashboard remains open in the background. Closing the page ends those alerts, not the worker. Scheduled scan and digest status is separate under Notifications.
+
+## 21-day verification
+
+Open Activity > 21-day verification. The first readable all-type sample starts one shared window. Installation, login and heartbeat alone do not start it. Leave Chrome running, signed in, with passive checks enabled. The popup and dashboard can close. Missing accounts, sleeping computers and unreadable panels can leave gaps. The final two hours after the window are for retries.
+
+An independent reader samples known English finish sentences from the same visible Studio surfaces, including accessibility labels and scroll passes. Only the channel receipt, bounded title, outcome and age are kept in the audit. This does not verify tests YouTube never surfaced, unrecognized wording, or the accuracy of a reported winner. It measures the delivery and linking of visible evidence, not all tests in existence. The observer cannot create a finish, change reviewer decisions or write to YouTube or Sheets.
+
+Each distinct channel, full title, outcome and overlapping time range is counted once. An ambiguous time or conflicting test link is uncertain. A missed delivery has two hours to arrive. The report separates recovered late arrivals and previously stored events from newly stored matches. An hourly slot is only verified with a complete independent sample and committed receipt. Coverage begins with a channel's first qualifying attempt; new channels have separate histories. Missing hours are unknown, not zero finishes. A removed watcher can remain in the historical report.
+
+The read-only local report runs with `node --env-file=.env.production.local scripts/studio-audit-status.mjs`. It never initializes schema or prints titles, raw notifications or credentials. Codex checks this report independently of team email, Slack and Vercel cron. Do not turn on team digests to run verification.
 
 ## Evidence boundaries
 

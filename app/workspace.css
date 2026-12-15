@@ -114,6 +114,9 @@ html[data-theme="dark"] .app-shell :is(.primary-button,.studio-button):not(.open
 .activity-sheet h2 {margin-right:auto}
 .activity-sheet>header {gap:8px}
 .activity-filters {display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:16px 0}
+.activity-views {display:flex;gap:5px;min-width:0;max-width:100%}
+.activity-sheet .activity-views button {justify-content:center;line-height:1.3}
+.activity-sheet .activity-views button:hover {color:var(--text);border-color:var(--muted)}
 .activity-sheet :is(.activity-filters,details) button {background:none;color:var(--muted);display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:13px}
 .activity-sheet .activity-filters button[aria-pressed=true] {color:var(--text);background:var(--surface-2)}
 .activity-sheet a {font-size:13px;color:var(--blue);text-transform:capitalize;margin-left:auto}
@@ -129,6 +132,46 @@ html[data-theme="dark"] .app-shell :is(.primary-button,.studio-button):not(.open
 .activity-sheet code {display:block;margin:8px 0;user-select:all}
 .activity-sheet summary {cursor:pointer;width:fit-content}
 .activity-sheet details span {margin-left:8px}
+.activity-sheet>p[role=alert] {color:var(--red);font-size:13px;margin-bottom:12px}
+.studio-audit {border-top:1px solid var(--line);padding-top:16px}
+.studio-audit h3 {display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:15px;line-height:1.35;margin:20px 0 0}
+.studio-audit h3:first-child {margin-top:0}
+.studio-audit h3 svg {color:var(--blue)}
+.studio-audit h3 strong {margin-left:auto;font-size:14px}
+.studio-audit p,.studio-audit small {font-size:13px;color:var(--muted)}
+.studio-audit time {display:inline-block}
+.audit-counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 18px;margin:12px 0 0;padding:14px 0;border-block:1px solid var(--line)}
+.audit-counts div {display:grid;grid-template-columns:1fr auto;align-content:start;align-items:baseline;gap:2px 6px}
+.audit-counts dt {font-size:13px;font-weight:600}
+.audit-counts dd {margin:0;font-size:16px;font-weight:650}
+.audit-counts dd+dd {grid-column:1/-1;font-size:12px;color:var(--muted);font-weight:400}
+.audit-counts .audit-linked {color:var(--green)}
+.audit-counts .audit-missing {color:var(--red)}
+.audit-counts :is(.audit-uncertain,.audit-pending) {color:var(--amber)}
+.studio-audit em {font-style:normal;color:var(--amber);font-weight:600}
+.studio-audit .audit-channel {margin:0;border-bottom:1px solid var(--line)}
+.studio-audit .audit-channel summary {display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto 15px;align-items:center;gap:3px 10px;padding:12px 0;list-style:none}
+.audit-channel summary::-webkit-details-marker {display:none}
+.audit-channel summary:hover strong,.audit-channel[open] summary svg {color:var(--blue)}
+.audit-channel[open] summary svg {transform:rotate(180deg)}
+.audit-channel summary strong {font-size:14px;color:var(--text)}
+.audit-channel summary b {color:var(--text)}
+.audit-channel summary small {display:flex;flex-wrap:wrap;gap:2px 6px}
+.audit-channel summary :where(b,small:last-child) {text-align:right;justify-content:flex-end}
+.audit-counts.compact {margin:0 0 12px;padding:10px 12px;gap:5px 18px;background:var(--surface-2);border:none;border-radius:6px}
+.audit-counts.compact dd {font-size:13px;color:var(--text)}
+.audit-example {padding:11px 0;border-bottom:1px solid var(--line)}
+.audit-example p {margin:3px 0 0}
+.audit-example em {display:inline-block}
+.audit-example em::first-letter {text-transform:uppercase}
+@media(max-width:500px) {
+  .activity-sheet .activity-views {width:100%}
+  .activity-sheet .activity-views button {padding:6px 5px;flex:auto}
+  .audit-counts {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .studio-audit .audit-channel summary {grid-template-columns:minmax(0,1fr) 15px}
+  .audit-channel summary svg {grid-row:1;grid-column:2}
+  .audit-channel summary :is(b,small) {grid-column:1/-1;text-align:left;justify-content:flex-start}
+}
 .queue-loading {display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
 .queue-loading i {display:block;background:var(--surface);border:1px solid var(--border);height:220px;border-radius:8px}
 body:has(.detector-dialog[open]) {overflow:hidden}

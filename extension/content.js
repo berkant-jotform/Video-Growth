@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.0.0";
+globalThis.__youtubeAbTestsConnectorVersion = "2.1.0";
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
   minTextLength: MIN_TEXT_LENGTH,
@@ -101,7 +101,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type !== "scrape-studio-notifications") return false;
   const config = normalizeRuntimeConfig(message.runtimeConfig);
-  scrapeStudioNotifications(config)
+  scrapeStudioNotifications(config, message.collectWitness === true)
     .then(({ events, diagnostics }) => sendResponse({ ok: true, events, candidates: events.length,
       diagnostics: { ...diagnostics, runtimeConfigVersion: config.version || "" } }))
     .catch(error => sendResponse({ ok: false, error: error.message,
@@ -197,15 +197,112 @@ function verifiedEmpty() {
       queryAllDeep("ytcp-notifications-empty-state,[data-notifications-empty=true]", panel).some(isVisible)));
 }
 
-async function scrapeStudioNotifications(config) {
+// Independent of the event parser: only a matched heading, title and its
+// corresponding Studio sentence may leave the panel. Never retain raw copy.
+const WITNESS_EVIDENCE = {
+  won: /^We updated your video to use the winner/i,
+  "performed well for all": /^Results? with very similar performance/i,
+  inconclusive: /^(?:The test completed with no winner|Not enough (?:views|impressions|data|traffic) to (?:determine|declare) a winner)/i
+};
+
+function sampleBellText(witness, value) {
+  if (!value) return;
+  if (value.length > 64000) witness.truncated = true;
+  const source = value.slice(0, 64000).replace(/[^\S\r\n]+/g, " ");
+  const headings = /A\/B\s+test\s+(won|performed\s+well\s+for\s+all|inconclusive)\s+/gi;
+  for (const heading of source.matchAll(headings)) {
+    const status = heading[1].toLowerCase().replace(/\s+/g, " ");
+    const start = heading.index + heading[0].length;
+    const part = source.slice(start, start + 360);
+    // Keep line breaks as row boundaries. A title can have its own colons.
+    const boundary = part.match(/^([^\r\n]+?):\s*(?=We updated|Results? with|The test completed|Not enough)/i);
+    if (!boundary) {
+      if (/^[^\r\n]{201}/.test(part)) witness.truncated = true;
+      continue;
+    }
+    const title = boundary[1].trim();
+    if (!title || /A\/B\s+test|new notification|\d+ \w+ ago|https?:\/\/|\S+@\S+\.\S+/i.test(title)) continue;
+    const rest = part.slice(boundary[0].length).replace(/\s+/g, " ");
+    const evidence = rest.match(WITNESS_EVIDENCE[status])?.[0];
+    if (!evidence) continue;
+    const tail = rest.slice(evidence.length);
+    if (!/^(?:$|[\s.,!\d]|(?:(?:title|thumbnail) )?A\/B test|New notification)/i.test(tail)) continue;
+    if (title.length > 200) {
+      witness.truncated = true;
+      continue;
+    }
+    const age = tail.match(/^[.,!\s]*(\d{1,4} (?:second|minute|hour|day|week|month|year)s? ago|just now|today|yesterday)/i)?.[1].toLowerCase() || "";
+    const text = "A/B test " + status + " " + title + ": " + evidence[0].toUpperCase() + evidence.slice(1).toLowerCase();
+    // A label may omit the timestamp present in the rendered panel.
+    const duplicate = witness.items.find(item => item.text === text && (!age || !item.age || item.age === age));
+    if (duplicate) {
+      duplicate.age ||= age;
+    } else if (witness.items.length < 60) {
+      witness.items.push({ text, age });
+    } else {
+      witness.truncated = true;
+      return;
+    }
+  }
+}
+
+function sampleBellSurfaces(witness, config) {
+  const selectors = ["ytcp-notifications-dialog", "ytcp-notification-menu", ...NOTIFICATION_SELECTORS,
+    "ytd-multi-page-menu-renderer", "tp-yt-iron-dropdown", ...selectorList(config.notificationSurfaceSelectors, [])];
+  const busy = "[aria-busy=true],[role=progressbar]";
+  const excluded = "input,textarea,[contenteditable=true],ytcp-social-suggestions-textbox,[aria-hidden=true]," + busy;
+  function readVisibleText(text) {
+    const content = text?.slice(0, 64000).trim().replace(/\s+/g, " ");
+    if (!content || /^(?:(?:notifications|bildirimler|all|earn|policy|analytics|ideas|news|today|this week|older|loading[.\u2026]*)\s*)+$/i.test(content)) return;
+    witness.readable = true;
+    sampleBellText(witness, text);
+  }
+  for (const panel of queryAllDeep(selectors.join(","))) {
+    if (panel === document.body || panel === document.documentElement || !isVisible(panel) ||
+        panel.closest(excluded) || panel.querySelector?.(busy)) continue;
+    const text = panel.innerText || "";
+    const label = panel.getAttribute("aria-label") || "";
+    // Generic dropdowns can also be account menus or other Studio controls.
+    if (["ytd-multi-page-menu-renderer", "tp-yt-iron-dropdown"].includes(panel.localName) &&
+        !/notifications?|bildirim/i.test(text + " " + label)) continue;
+    readVisibleText(text);
+    sampleBellText(witness, label);
+    for (const node of queryAllDeep("*", panel)) {
+      if (node === panel) continue;
+      const shadowChild = node.parentNode?.host;
+      const aria = node.getAttribute("aria-label");
+      const empty = node.matches("ytcp-notifications-empty-state,[data-notifications-empty=true]");
+      if ((!shadowChild && !aria && !empty) || !isVisible(node) || node.closest(excluded)) continue;
+      if (empty) witness.readable = true;
+      if (shadowChild) readVisibleText(node.innerText);
+      sampleBellText(witness, aria);
+    }
+  }
+  // Some Studio layouts expose only a marked notification label.
+  for (const node of queryAllDeep("[aria-label]")) {
+    const label = node.getAttribute("aria-label");
+    if (/^new notification[.:]\s*(?:(?:title|thumbnail) )?A\/B test /i.test(label) &&
+        isVisible(node) && !node.closest(excluded)) sampleBellText(witness, label);
+  }
+  if (witness.items.length) witness.readable = true;
+}
+
+async function scrapeStudioNotifications(config, collectWitness = true) {
   const url = location.href;
   const channelId = detectChannelId();
   if (!channelId) throw new Error("No verified channel ID.");
   const events = [];
+  const witness = { readable: false, truncated: false, items: [] };
   let rows = 0;
   let labels = 0;
   let incomplete = false;
   function collect() {
+    try {
+      if (collectWitness) sampleBellSurfaces(witness, config);
+    } catch {
+      // A failed diagnostic read must never change the normal scrape.
+      witness.truncated = true;
+    }
     const capture = collectNotificationEvents(config);
     incomplete ||= capture.incomplete;
     events.push(...capture.events);
@@ -241,7 +338,7 @@ async function scrapeStudioNotifications(config) {
       notificationButtonFound: Boolean(lastNotificationOpenResult?.foundButton),
       visibleNotificationContainers: rows, accessibleNotificationCount: labels,
       notificationOpenResult: lastNotificationOpenResult, checkedAt: new Date().toISOString(),
-      truncated: incomplete, eventCount: combined.length, pageIdentity: detectPageIdentity()
+      truncated: incomplete, witness, eventCount: combined.length, pageIdentity: detectPageIdentity()
     }
   };
 }

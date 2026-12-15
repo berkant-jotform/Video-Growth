@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
+import { LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
 import {
   ArrowRight,
   BellRing,
@@ -23,6 +24,8 @@ import { DetectorDialog } from "@/components/DetectorDialog.jsx";
 import { useQueueSync } from "@/components/useQueueSync.js";
 import { Activity, CircleHelp, LayoutGrid, Rows3, Settings2 } from "lucide-react";
 import CheckActivity from "./CheckActivity.jsx";
+import FinishEvidence from "./FinishEvidence.jsx";
+import { evidenceResultLabel, resultSource } from "@/lib/finish-evidence.mjs";
 import { scanAdvice, staleScan } from "@/lib/check-activity.mjs";
 import { studioDestination } from "@/lib/studio-url.mjs";
 import { StudioPulse, ReviewMetrics } from "@/components/StudioPulse.jsx";
@@ -1156,8 +1159,8 @@ export default function DetectorPage({ session }) {
   const coveredChannels = coverageChannelNames({connectorConfig, runs: [], selectedChannels: scanChannels});
   const recentPassiveStudioData = hasFreshConnectorData(connectorStatus, checkOperation?.channels?.length ? checkOperation.channels : coveredChannels, clock, undefined, checkOperation?.testType || scanType);
   const failedScan = lastScan?.status === "failed" || staleScan(lastScan, clock);
-  const needsUpdate = connectorStatus.some(d=>d.active && isOlderVersion(d.version,"2.0.0")) &&
-    !connectorStatus.some(d=>d.active && !isOlderVersion(d.version,"2.0.0"));
+  const needsUpdate = connectorStatus.some(d=>d.active && isOlderVersion(d.version,LATEST_EXTENSION_VERSION)) &&
+    !connectorStatus.some(d=>d.active && !isOlderVersion(d.version,LATEST_EXTENSION_VERSION));
   const attention = failedScan || needsUpdate || lastScan?.warnings?.length || checkOperation?.extension === "warn" && !checkOperation.stopped;
   const firstLoad = loading && !lastRead;
 
@@ -1236,7 +1239,7 @@ export default function DetectorPage({ session }) {
             <StudioPulse devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
               channels={coveredChannels} type={scanType} />
             {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
-            {needsUpdate && <div className="sync-delay" role="status">Extension 2.0 is needed to verify Studio reads. <a href="/extension">Update extension</a></div>}
+            {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} adds automated bell verification. <a href="/extension">Update extension</a></div>}
             {failedScan && !scanBusy && <div className="sync-delay" role="alert">Latest refresh {lastScan?.status === "failed" ? "failed" : "stopped reporting"}. Earlier results may be stale. <button onClick={()=>setActivity(true)}>See what happened</button></div>}
             {checkOperation ? <UnifiedCheckStatus operation={checkOperation} recentPassiveStudioData={recentPassiveStudioData} /> : null}
           </div>
@@ -2556,9 +2559,9 @@ function CardVisual({ run, result }) {
       </div>
     );
   }
-  if (run.finishEventText && (run.unregistered || isAppManagedRun(run))) {
+  if (run.finishEventValid !== false && run.finishEventText && (run.unregistered || isAppManagedRun(run))) {
     return <div className="signal-excerpt">
-      <strong><BellRing size={14} />Studio notification</strong>
+      <strong><BellRing size={14} />{finishSignalSourceName(run.finishEventSource) || "Studio signal"}</strong>
       <span>{run.finishEventText.slice(0, 380)}</span>
     </div>;
   }
@@ -2580,15 +2583,8 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
       <h2>{run.videoTitle || run.currentYoutubeTitle || run.videoId}</h2>
       <div className="detail-status">
         <span className={`badge ${statusKey(run)}`}>{SECTION_LABELS[statusKey(run)] || titleCase(statusKey(run))}</span>
-        <strong>
-          {run.result === "winner" && run.explicitWinnerVariant
-            ? `YouTube winner ${run.explicitWinnerVariant}`
-            : resultDisplayLabel(run.result)}
-        </strong>
+        <strong>{evidenceResultLabel(run)}</strong>
       </div>
-      {run.result === "unknown" && run.highestShareVariant ? (
-        <p className="muted">{highestShareDescription(run.highestShareVariant)}</p>
-      ) : null}
       <a
         className={`studio-button wide${opened ? " opened" : ""}`}
         href={studioDestination(run)}
@@ -2599,25 +2595,14 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, quick
         {opened ? <Check size={18} /> : <ExternalLink size={18} />}
         {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
       </a>
+      <FinishEvidence run={run} />
       <div className="detail-grid">
         <Info label="Video ID" value={run.videoId || "Missing"} />
-        <Info label="Source row" value={run.unregistered ? "No unique sheet match" : isAppManagedRun(run) ? "Studio finish · No matching sheet row" : `${run.sheetName} row ${run.rowNumber}`} />
         {run.duplicateCount ? <Info label="Merged copies" value={`${run.duplicateCount + 1} equivalent sheet rows`} /> : null}
-        <Info label="Signal" value={signalSourceLabel(run)} />
+        <Info label="Test type" value={titleCase(run.testType || "unknown")} />
         <Info label="Test lasted" value={testDurationLabel(run)} />
         <Info label="Extension" value={run.connectorCovered ? `Watching${run.connectorActorName ? ` by ${run.connectorActorName}` : ""}` : "Not watching"} />
-        <Info label="Start" value={run.startDate || "Missing"} />
-        <Info label="Sheet finish" value={run.effectiveFinishDate || "Blank"} />
       </div>
-      {run.finishEventText ? (
-        <section className="drawer-section">
-          <h3>Finish Signal</h3>
-          <p>{run.finishEventText}</p>
-          <p className="muted">
-            {signalSourceLabel(run)} · {finishSignalTimeLabel(run)} · {run.matchedConfidence || "matched"}
-          </p>
-        </section>
-      ) : null}
       {run.unregistered ? (
         <section className="drawer-section">
           <h3>Sheet Match</h3>
@@ -3062,9 +3047,9 @@ function tokenOverlap(a, b) {
 
 function outcomeLabel(run) {
   if (run.evidenceDisputed) return "Studio reported different results for this test. Verify the outcome before deciding.";
+  if (run.queueStatus === "action_conflict") return `Saved: ${run.latestAction || "unknown"}. ${resultSource(run) || "Recorded result"}: ${sheetResultText(run)}. Resolve before closing.`;
   if (run.unregistered) return "Studio finish without a unique test match.";
   if (isAppManagedRun(run)) return run.testType === "unknown" ? "Studio did not specify title or thumbnail." : "Confirmed in YouTube Studio.";
-  if (run.queueStatus === "action_conflict") return `Tool says ${run.latestAction}; sheet now says ${sheetResultText(run)}. Resolve before closing.`;
   if (run.queueStatus === "confirmed_finished") {
     if (run.finishEventSource === "studio_page_status") return "Studio edit page says this test finished";
     if (isStudioFinishSignalSource(run.finishEventSource)) return "Studio notification confirmed this test finished";
@@ -3101,7 +3086,7 @@ function cardResult(run) {
     };
   }
   if (run.queueStatus === "action_conflict") {
-    return { key: "action_conflict", label: "Conflict", value: "Tool vs sheet", tone: "danger" };
+    return { key: "action_conflict", label: "Conflict", value: `Saved vs ${resultSource(run) || "recorded"}`, tone: "danger" };
   }
   if (run.queueStatus === "confirmed_finished") {
     return canonical.key === "unknown_result"
@@ -3175,21 +3160,21 @@ function detectedOutcomeLabel(outcome) {
 }
 
 function canonicalResultCard(run) {
+  const source = resultSource(run);
+  const basis = source ? `Explicit ${source} result` : run.resultEvidence === "inferred_legacy" ? "Legacy inference" : "Source not recorded";
   if (run.result === "winner") {
     return {
       key: "winner",
-      label: run.explicitWinnerVariant
-        ? `YouTube winner ${run.explicitWinnerVariant}`
-        : "YouTube winner",
-      value: "Explicit YouTube result",
-      tone: "success"
+      label: evidenceResultLabel(run),
+      value: basis,
+      tone: source ? "success" : "neutral"
     };
   }
   if (run.result === "performed_same") {
     return {
       key: "no_clear",
       label: "Performed similarly",
-      value: "Explicit YouTube result",
+      value: basis,
       tone: "warning"
     };
   }
@@ -3202,10 +3187,10 @@ function canonicalResultCard(run) {
     };
   }
   if (run.result === "cancelled") {
-    return { key: "cancelled", label: "Cancelled", value: "Explicit result", tone: "neutral" };
+    return { key: "cancelled", label: "Cancelled", value: basis, tone: "neutral" };
   }
   if (run.result === "running") {
-    return { key: "running", label: "Running", value: "Explicit status", tone: "neutral" };
+    return { key: "running", label: "Running", value: basis, tone: "neutral" };
   }
   return {
     key: "unknown_result",
@@ -3246,7 +3231,7 @@ function quickActionLabel(action) {
 }
 
 function ConflictResolutionPrompt({ run, busy, onResolve }) {
-  if (run.queueStatus !== "action_conflict") return null;
+  if (run.queueStatus !== "action_conflict" || run.evidenceDisputed) return null;
   const sheetAction = explicitOutcomeAction({
     result: run.result,
     resultEvidence: run.resultEvidence,
@@ -3257,7 +3242,7 @@ function ConflictResolutionPrompt({ run, busy, onResolve }) {
   return (
     <div className="conflict-resolution-prompt">
       <span>
-        <strong>Sheet result: {sheetAction}</strong>
+        <strong>{resultSource(run)} result: {sheetAction}</strong>
         <em>Replace the saved {run.latestAction || "tool"} decision and close this conflict.</em>
       </span>
       <button
@@ -3265,7 +3250,7 @@ function ConflictResolutionPrompt({ run, busy, onResolve }) {
         disabled={Boolean(busy)}
         onClick={() => onResolve(run, sheetAction)}
       >
-        {saving ? "Fixing..." : `Use sheet result ${sheetAction}`}
+        {saving ? "Fixing..." : `Use ${resultSource(run)} result ${sheetAction}`}
       </button>
     </div>
   );
@@ -3359,11 +3344,12 @@ function testDurationLabel(run) {
   const end = new Date(endDate);
   if (Number.isNaN(start.valueOf()) || Number.isNaN(end.valueOf()) || end < start) return "Unknown";
   const days = Math.round((end - start) / 86400000);
-  return days === 0 ? "Under a day" : (run.finishEventNotificationAge ? "About " : "") + days + (days === 1 ? " day" : " days");
+  const estimated = endDate === run.finishEventOccurredAt && run.finishEventNotificationAge;
+  return days === 0 ? "Under a day" : (estimated ? "About " : "") + days + (days === 1 ? " day" : " days");
 }
 
 function signalEndDate(run) {
-  if (run.finishEventOccurredAt && run.finishEventSource !== "metadata") return run.finishEventOccurredAt;
+  if (run.finishEventValid !== false && run.finishEventSource && run.finishEventSource !== "metadata" && run.finishEventOccurredAt) return run.finishEventOccurredAt;
   return run.finishDate ? run.finishDate + "T00:00:00" : "";
 }
 

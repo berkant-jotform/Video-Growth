@@ -36,6 +36,42 @@ const event = {
   rawText: "A/B test performed well for all Creating forms with Claude: Results with very similar performance"
 };
 test.after(() => db.close());
+test("independent verification starts once, never writes finish events and stops after 21 days",async()=>{
+  await repo.lastScanRun();
+  const {recordStudioAudit,getStudioAudit} = await import("../lib/studio-audit.js");
+  const scope = {testType:"all"};
+  const scan = {scanId:"probe",scope,receipts:[{channel:"Jotform",checkedAt:new Date().toISOString(),
+    scope,expectedChannelId:event.channelId,observedChannelId:event.channelId,scanId:"probe",
+    readMethod:"rows",readVerified:true,status:"checked",committed:true}],
+    witnesses:[{channelId:event.channelId,readable:false,items:[]}]};
+  await recordStudioAudit("dev",scan);
+  assert.equal((await getStudioAudit()).state,"waiting");
+  scan.witnesses[0].readable=true;
+  scan.witnesses[0].items.push({text:event.rawText,age:"1 day ago"});
+  const receipt=await recordStudioAudit("dev",scan);
+  assert.equal(receipt.scanId,scan.scanId);
+  assert.ok(receipt.endsAt);
+  await recordStudioAudit("dev",scan);
+  const report=await getStudioAudit();
+  assert.equal(report.state,"running");
+  assert.equal(report.totals.pending,1);
+  assert.equal(report.channels[0].verifiedHours,1);
+  assert.equal((await sql`SELECT 1 FROM finish_events`).length,0);
+  await sql`INSERT INTO finish_events(event_id,event_hash,source,channel_id,raw_text,notification_age)
+    VALUES ('audit_event','audit_hash','studio_accessibility_label',${event.channelId},${event.rawText},'1 day ago')`;
+  assert.equal((await getStudioAudit()).totals.unlinked,1);
+  await db.exec("UPDATE finish_events SET processing_status='matched',test_run_id='audit_run' WHERE event_id='audit_event'");
+  const linked=await getStudioAudit();
+  assert.equal(linked.totals.newlyLinked,1);
+  assert.equal(linked.totals.linked,1);
+  await db.exec("DELETE FROM finish_events WHERE event_id='audit_event'");
+  await db.exec("UPDATE studio_audit_window SET started_at=NOW()-interval '22 days',ends_at=NOW()-interval '1 day'");
+  scan.receipts[0].scanId=scan.scanId="another";
+  await recordStudioAudit("dev",scan);
+  assert.equal((await sql`SELECT 1 FROM studio_audit_reads`).length,1);
+  assert.equal((await getStudioAudit()).state,"complete");
+  await db.exec("TRUNCATE studio_audit_reads,studio_audit_window");
+});
 test("schema startup leaves a live scan intact and activity reads never claim it",async()=>{
   await repo.lastScanRun();
   await db.exec(`

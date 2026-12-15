@@ -1,4 +1,5 @@
 import { sanitizeReceipts } from "@/lib/channel-receipts.mjs";
+import { recordStudioAudit } from "@/lib/studio-audit.js";
 import { requireConnector } from "@/lib/connector-auth.js";
 import { json, errorJson } from "@/lib/http.js";
 import { extractAccessibleFinishEventsFromScan, parseConnectorChannels } from "@/lib/finish-events.mjs";
@@ -48,6 +49,15 @@ export async function POST(request) {
         diagnosticLog: sanitizeExtensionDiagnosticLog(body.diagnosticLog)
       }
     });
+    let verificationReceipt;
+    if (Array.isArray(body.lastStudioScan?.witnesses)) {
+      try {
+        verificationReceipt = await recordStudioAudit(connectorId,body.lastStudioScan);
+      } catch (error) {
+        // Never disrupt delivery or log the bell contents.
+        console.warn("Studio audit sample not saved", error?.code || "storage unavailable");
+      }
+    }
     const diagnosis = lastStudioScan?.diagnosis || null;
     const totals = lastStudioScan?.totals || {};
     // v2 sends durable, individually acknowledged events. Do not replay debug text.
@@ -99,6 +109,7 @@ export async function POST(request) {
       ok: true,
       connectorId,
       connectorStatus: status,
+      verificationReceipt,
       recoveredSignals: {
         found: recoveredEvents.length,
         matched: recoveredSignals.filter((item) => item.processingStatus === "matched").length,

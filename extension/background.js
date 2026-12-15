@@ -8,6 +8,8 @@ import {
   progressPercent,
   shouldRetryOutboxItem,
   stableEventKey,
+  passiveHealth,
+  scanWitnesses,
   channelReceipts,
   expectedChannel,
   studioChannelId,
@@ -97,6 +99,7 @@ let studioScrapePromise = null;
 let watcherOpenPromise = null;
 let connectorJobPromise = null;
 let localScanPromise = null;
+let passivePromise = null;
 const deepScanTabs = new Set();
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -115,6 +118,9 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(() => {
   runStartupMaintenance().catch(() => {});
 });
+
+// A worker can wake for a tab or message even if Chrome lost both alarms.
+ensureScanAlarms().catch(() => {});
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status !== "complete") return;
@@ -143,16 +149,12 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       message: "Queued app check could not run",
       context: { error: error.message }
     }));
+    await runPassiveCheck("poll").catch(() => {});
     return;
   }
   if (alarm.name !== "youtube-ab-heartbeat") return;
-  await sendHeartbeat().catch((error) => appendDiagnosticLog({
-    category: "heartbeat",
-    severity: "warning",
-    message: "Scheduled heartbeat failed",
-    context: { error: error.message }
-  }));
-  await requestStudioScrapeGuarded().catch((error) => appendDiagnosticLog({
+  await ensureScanAlarms();
+  await runPassiveCheck("scheduled", alarm.scheduledTime).catch((error) => appendDiagnosticLog({
     category: "extension_scan",
     severity: "warning",
     message: "Scheduled scan failed",
@@ -235,9 +237,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
+function passiveMinutes(config) {
+  return Math.max(15, Math.min(240, Number(config?.pollMinutes) || 60));
+}
+
 async function ensureScanAlarms(config) {
   config ??= (await chrome.storage.local.get(["lastConnectorConfig"]).catch(() => ({}))).lastConnectorConfig;
-  const scan = Math.max(15, Math.min(240, Number(config?.pollMinutes) || 60));
+  const scan = passiveMinutes(config);
   const command = Math.max(1, Math.min(15, Number(config?.commandPollMinutes) || 1));
   // Recreating an unchanged alarm restarts its countdown.
   async function ensure(name, periodInMinutes, delayInMinutes) {
@@ -260,9 +266,9 @@ async function runStartupMaintenance() {
   await ensureScanAlarms();
   await injectAppBridgeIntoAppTabs().catch(() => {});
   await recoverInterruptedOperation().catch(() => {});
-  await sendHeartbeat().catch(() => {});
+  const result = await runPassiveCheck("startup").catch(() => null);
+  if (result?.skipped) await sendHeartbeat().catch(() => {});
   await processQueuedConnectorJobs().catch(() => {});
-  await runStartupCatchupIfNeeded().catch(() => {});
 }
 
 async function buildControlStatus() {
@@ -314,15 +320,46 @@ async function prepareSourceEvents(events, tab, watcherTabs) {
   };
 }
 
-async function runStartupCatchupIfNeeded() {
-  const [local, runtimeConfig] = await Promise.all([
-    chrome.storage.local.get(["lastStudioScanAt"]),
-    runtimeConfigForScan()
+async function showPassiveHealth(monitor) {
+  if (!chrome.action) return;
+  const title = monitor.warning
+    ? "Studio monitoring needs attention. Check the watcher tabs and notification menus."
+    : chrome.runtime.getManifest?.().action?.default_title || "YouTube A/B Tests Connector";
+  await Promise.allSettled([
+    chrome.action.setBadgeText({ text: monitor.warning ? "!" : "" }),
+    chrome.action.setTitle({ title })
   ]);
-  const lastScanAt = new Date(local.lastStudioScanAt || 0).getTime();
-  const maxAge = Math.max(5, Number(runtimeConfig.startupCatchupMinutes || 20)) * 60_000;
-  if (lastScanAt && Date.now() - lastScanAt < maxAge) return { ok: true, skipped: true };
-  return requestStudioScrapeGuarded({ userInitiated: false, avoidTabSwitch: true });
+}
+
+function runPassiveCheck(reason, scheduledTime) {
+  if (passivePromise) return passivePromise;
+  passivePromise = (async () => {
+    const settings = await getSettings();
+    if (!settings.connectorToken) return { skipped: true };
+    const { passiveMonitor: previous, lastConnectorConfig, lastStudioScanAt } =
+      await chrome.storage.local.get(["passiveMonitor", "lastConnectorConfig", "lastStudioScanAt"]);
+    const now = Date.now();
+    const interval = passiveMinutes(lastConnectorConfig) * 60_000;
+    // Seed once on upgrade. Subsequent manual scans never move this deadline.
+    const last = previous?.checkedAt || Date.parse(lastStudioScanAt);
+    const startup = reason === "startup";
+    const maxAge = startup ? Math.min(interval, (await runtimeConfigForScan()).startupCatchupMinutes * 60_000) : interval;
+    if (!previous?.running && (reason === "scheduled"
+      ? scheduledTime && previous?.checkedAt >= scheduledTime
+      : last && last <= now && now - last < maxAge)) {
+      if (!previous) await chrome.storage.local.set({ passiveMonitor: { checkedAt: last } });
+      if (startup) await showPassiveHealth(previous || {});
+      return { skipped: true };
+    }
+    // An interrupted attempt gets one open-tabs-only replay. If that worker
+    // also dies, wait for the next interval instead of spinning every poll.
+    const replay = Boolean(previous?.running);
+    await chrome.storage.local.set({ passiveMonitor: { ...previous, running: !replay, checkedAt: now } });
+    return requestStudioScrapeGuarded({
+      passive: true, openTabsOnly: replay || reason === "poll", avoidTabSwitch: true
+    });
+  })().finally(() => { passivePromise = null; });
+  return passivePromise;
 }
 
 async function pairExtension(payload = {}) {
@@ -530,7 +567,23 @@ function jobCompletionMessage(status, coverage) {
 
 function requestStudioScrapeGuarded(options = {}) {
   const previous = studioScrapePromise || Promise.resolve();
-  const operation = previous.catch(() => {}).then(() => requestStudioScrape(options)).finally(() => {
+  const operation = previous.catch(() => {}).then(async () => {
+    try {
+      return await requestStudioScrape(options);
+    } catch (error) {
+      if (!options.passive) throw error;
+      // A worker-level failure must not keep advertising the previous green scan.
+      const { lastConnectorConfig: config } = await chrome.storage.local.get(["lastConnectorConfig"]);
+      const watcherTabs = config?.watcherTabs || [];
+      const channelScope = normalizeChannels(config?.channels?.length ? config.channels : watcherTabs.map(tab => tab.label));
+      const scope = scanScopeSummary({ channelScope });
+      const scanId = crypto.randomUUID();
+      const receipts = channelReceipts([], { scanId, scope, watcherTabs });
+      await saveStudioScanResults([], { ...options, channelScope, watcherTabs, scope, receipts, scanId,
+        status: "partial", diagnosis: { severity: "warn", code: "partial", message: "Scheduled Studio check failed." } });
+      throw error;
+    }
+  }).finally(() => {
     if (studioScrapePromise === operation) studioScrapePromise = null;
   });
   studioScrapePromise = operation;
@@ -560,7 +613,11 @@ async function requestStudioScrape(options = {}) {
   const watcherTabs = remote.watcherTabs || [];
   const channelScope = normalizeChannels(options.channelScope?.length ? options.channelScope :
     remote.channels?.length ? remote.channels : watcherTabs.length ? watcherTabs.map(item => item.label) : settings.channels);
-  const scanOptions = { ...options, channelScope, runtimeConfig, watcherTabs };
+  const { verificationReceipt } = await chrome.storage.local.get(["verificationReceipt"]);
+  const ended = verificationReceipt && verificationReceipt.appUrl === settings.appUrl &&
+    Date.parse(verificationReceipt.endsAt) <= Date.now();
+  const scanOptions = { ...options, channelScope, runtimeConfig, watcherTabs, witnessCaptures: [],
+    collectWitness: !ended && !["title","thumbnail"].includes(options.testTypeScope) };
   const scope = scanScopeSummary(scanOptions);
   const context = { scanId: options.scanId || crypto.randomUUID(), jobId: options.connectorJob?.jobId || "", scope, watcherTabs };
   const ids = new Set(channelScope.map(channel => expectedChannel(channel, watcherTabs)).filter(Boolean));
@@ -585,6 +642,7 @@ async function requestStudioScrape(options = {}) {
     const target = watcherTabs.find(item => watcherId(item) === id);
     const hasWatcher = candidates.some(tab => tab.expectedWatcher || studioChannelId(tab.url) === id);
     let read = false;
+    let retry;
     for (const tab of candidates) {
       if (tab !== candidates[0] && await connectorJobCancelled(options.connectorJob)) {
         cancelled = true;
@@ -592,15 +650,41 @@ async function requestStudioScrape(options = {}) {
       }
       const result = await captureTab(tab, id, scanOptions);
       results.push(result);
+      if (!retry && !result.candidates && !result.identityConflict &&
+          (result.retryable || (result.captureVerified && result.diagnostics?.readMethod === "unread"))) {
+        retry = { tab, result };
+      }
       if (result.captureVerified && ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod)) {
         read = true;
         break;
       }
     }
     if (cancelled) break;
+    // Try another existing tab first. Never repeat a capture with deliveries,
+    // a timed-out menu interaction, or conflicting identity.
+    if (!read && retry && !results.some(row => row.expectedChannelId === id && row.candidates) &&
+        !(await connectorJobCancelled(options.connectorJob))) {
+      await delay(350);
+      const current = await chrome.tabs.get(retry.tab.id).catch(() => null);
+      if (current?.url === retry.tab.url && !current.discarded) {
+        const result = await captureTab(current, id, {
+          ...scanOptions, repair: retry.result.retryable,
+          runtimeConfig: { ...runtimeConfig, waitForRowsMs: Math.max(7000, runtimeConfig.waitForRowsMs),
+            waitAfterOpenMs: Math.max(1800, runtimeConfig.waitAfterOpenMs), accessibleLabelsEnabled: true }
+        });
+        if (result.captureVerified || !retry.result.captureVerified) results[results.indexOf(retry.result)] = result;
+        read = result.captureVerified && ["empty", "rows", "accessibility"].includes(result.diagnostics?.readMethod);
+      }
+    }
     if (!read && !hasWatcher && !options.openTabsOnly && runtimeConfig.openYoutubeFallback &&
         studioChannelId(target?.url) === id && !(await connectorJobCancelled(options.connectorJob))) {
       try {
+        const open = await chrome.tabs.query({ url: "https://studio.youtube.com/*" });
+        const existing = open.find(tab => studioChannelId(tab.url || tab.pendingUrl) === id);
+        if (existing) {
+          results.push(await captureTab(existing, id, scanOptions));
+          continue;
+        }
         const tab = await chrome.tabs.create({ url: target.url, active: false });
         const watcher = watcherRecord(tab, target);
         await saveOwnedWatcher(watcher);
@@ -627,15 +711,35 @@ async function requestStudioScrape(options = {}) {
     scanId: context.scanId, runtimeConfigVersion: runtimeConfig.version || "" };
 }
 
+async function boundedTabCall(promise, timeout = 3000) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Studio tab did not respond in time.")), timeout);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function captureTab(tab, expectedChannelId, options) {
   const result = { tabId: tab.id, tabTitle: tab.title || "", tabUrl: tab.url || "", expectedChannelId };
   try {
-    await waitForTabReady(tab.id, 8000);
-    await ensureContentScript(tab.id);
-    const response = await chrome.tabs.sendMessage(tab.id, {
-      type: "scrape-studio-notifications", runtimeConfig: options.runtimeConfig || DEFAULT_RUNTIME_CONFIG
-    });
-    const diagnostics = response?.diagnostics || {};
+    if (tab.discarded || tab.frozen) throw new Error("Studio tab is sleeping.");
+    const currentTab = await waitForTabReady(tab.id, 8000);
+    if (!currentTab || currentTab.discarded || currentTab.frozen ||
+        channelIdentityConflict(expectedChannelId, [], currentTab.url) ||
+        !/^https:\/\/(studio|www)\.youtube\.com\//.test(currentTab.url)) {
+      throw new Error("Studio tab changed or is unavailable.");
+    }
+    await ensureContentScript(tab.id, options.repair);
+    const config = options.runtimeConfig || DEFAULT_RUNTIME_CONFIG;
+    const timeout = 10_000 + config.waitAfterOpenMs + config.waitForRowsMs + config.scrollRounds * config.scrollDelayMs;
+    const response = await boundedTabCall(chrome.tabs.sendMessage(tab.id, {
+      type: "scrape-studio-notifications", runtimeConfig: config, collectWitness: options.collectWitness === true
+    }), timeout);
+    if (!response) throw new Error("No receiving end for Studio capture.");
+    const { witness, ...diagnostics } = response?.diagnostics || {};
     const events = response?.events || [];
     result.diagnostics = diagnostics;
     result.candidates = events.length;
@@ -653,6 +757,10 @@ async function captureTab(tab, expectedChannelId, options) {
     const { events: verified, rejected } = await prepareSourceEvents(events, current, options.watcherTabs);
     if (rejected) throw new Error("Unverified channel or page-status evidence.");
     result.captureVerified = true;
+    // Retain independent evidence even when a retry replaces this tab's parser result.
+    if (witness) options.witnessCaptures?.push({
+      captureVerified: true, expectedChannelId, diagnostics: { channelId: observed, witness }
+    });
     // The backend's scope filter takes labels even for requests addressed by ID.
     const channelScope = options.channelScope.map(channel =>
       options.watcherTabs.find(target => watcherId(target) === channel)?.label || channel);
@@ -661,6 +769,7 @@ async function captureTab(tab, expectedChannelId, options) {
       title: event.videoTitle || "", videoId: event.videoId || "", text: event.rawText
     })) };
   } catch (error) {
+    result.retryable = !result.captureVerified && /receiving end|could not establish connection/i.test(error.message);
     return { ...result, ok: false, error: error.message, deferred: result.candidates || 0 };
   }
 }
@@ -674,10 +783,18 @@ function shouldDeepScanFallback(results, options = {}) {
 }
 
 async function saveStudioScanResults(results, options = {}) {
+  const witnesses = options.collectWitness ? scanWitnesses(options.witnessCaptures || results, options) : undefined;
+  let passiveMonitor;
+  if (options.passive) {
+    const previous = (await chrome.storage.local.get(["passiveMonitor"])).passiveMonitor;
+    passiveMonitor = { checkedAt: Date.now(), ...passiveHealth(previous, options.receipts) };
+  }
   await chrome.storage.local.set({
+    ...(passiveMonitor ? { passiveMonitor } : {}),
     lastStudioScanAt: new Date().toISOString(),
     lastStudioScanResult: {
       scanId: options.scanId, jobId: options.jobId, receipts: options.receipts, status: options.status,
+      witnesses,
       openTabsOnly: options.openTabsOnly === true,
       tabs: results.map(summarizeTabScanResult),
       totals: summarizeScanResults(results),
@@ -686,6 +803,7 @@ async function saveStudioScanResults(results, options = {}) {
       diagnosis: options.diagnosis
     }
   });
+  if (passiveMonitor) await showPassiveHealth(passiveMonitor).catch(() => {});
   await appendDiagnosticLog({
     category: "extension_scan",
     severity: options.diagnosis.severity,
@@ -699,7 +817,8 @@ async function saveStudioScanResults(results, options = {}) {
         candidates: Number(tab.candidates || 0),
         received: Number(tab.received || 0),
         error: tab.error || "",
-        diagnostics: tab.diagnostics || {}
+        readMethod: tab.diagnostics?.readMethod || "unread",
+        menuOpened: Boolean(tab.diagnostics?.menuOpened)
       }))
     }
   });
@@ -732,10 +851,10 @@ async function collectScrapeTabs(includeYoutube) {
 }
 
 async function enrichStudioTab(tab) {
-  if (!tab?.id) return tab;
+  if (!tab?.id || tab.discarded || tab.frozen) return tab;
   try {
     await ensureContentScript(tab.id);
-    const status = await chrome.tabs.sendMessage(tab.id, { type: "studio-tab-status" });
+    const status = await boundedTabCall(chrome.tabs.sendMessage(tab.id, { type: "studio-tab-status" }));
     return { ...tab, studioStatus: status || {} };
   } catch {
     return { ...tab, studioStatus: {} };
@@ -799,49 +918,36 @@ function summarizeScanResults(results) {
   );
 }
 
-async function ensureContentScript(tabId) {
-  const status = await chrome.scripting
+async function ensureContentScript(tabId, repair = false) {
+  const probe = () => boundedTabCall(chrome.scripting
     .executeScript({
       target: { tabId },
       func: () => ({
         loaded: Boolean(globalThis.__youtubeAbTestsConnectorLoaded),
         version: String(globalThis.__youtubeAbTestsConnectorVersion || "")
       })
-    })
-    .then((results) => results?.[0]?.result || { loaded: false, version: "" })
-    .catch(() => ({ loaded: false, version: "" }));
-  if (status.loaded && status.version === EXTENSION_VERSION) return;
-  if (status.loaded && status.version && status.version !== EXTENSION_VERSION) {
-    const watcher = await ownedWatcherForTab(tabId);
-    if (!watcher?.owned) {
-      throw new Error("This user-owned tab still has an older extension script. Reload it manually or open the dedicated watcher tab.");
-    }
-    await chrome.tabs.reload(tabId).catch(() => {});
-    await waitForTabReady(tabId, 8000).catch(() => {});
-    await delay(700);
-    const reloaded = await chrome.scripting
-      .executeScript({
-        target: { tabId },
-        func: () => String(globalThis.__youtubeAbTestsConnectorVersion || "")
-      })
-      .then((results) => results?.[0]?.result || "")
-      .catch(() => "");
-    if (reloaded === EXTENSION_VERSION) return;
-  }
-  await chrome.scripting.executeScript({
+    })).then(results => results?.[0]?.result);
+  const status = await probe();
+  if (!repair && status?.loaded && status.version === EXTENSION_VERSION) return;
+  // Never reload the page. A stale script that cannot be replaced safely
+  // must not be trusted just because executeScript resolved.
+  await boundedTabCall(chrome.scripting.executeScript({
     target: { tabId },
     files: ["content.js"]
-  });
-  await delay(100);
+  }));
+  const installed = await probe();
+  if (!installed?.loaded || installed.version !== EXTENSION_VERSION) {
+    throw new Error("Studio content script is outdated or unavailable.");
+  }
 }
 
 async function waitForTabReady(tabId, timeoutMs = 5000) {
   if (!tabId) return;
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const tab = await boundedTabCall(chrome.tabs.get(tabId)).catch(() => null);
     if (!tab) return;
-    if (tab.status === "complete") return;
+    if (tab.status === "complete") return tab;
     await delay(250);
   }
 }
@@ -1202,7 +1308,7 @@ async function readOwnedWatchers() {
   const valid = [];
   for (const watcher of stored) {
     const tab = await chrome.tabs.get(watcher.tabId).catch(() => null);
-    if (!tab?.id || !/^https:\/\/studio\.youtube\.com\//i.test(tab.url || "")) continue;
+    if (!tab?.id || studioChannelId(tab.url) !== watcher.channelId) continue;
     valid.push({ ...watcher, currentUrl: tab.url || "" });
   }
   if (valid.length !== stored.length) await chrome.storage.local.set({ [OWNED_WATCHERS_KEY]: valid });
@@ -1312,10 +1418,7 @@ async function syncOwnedWatchersWithConfig(config = {}) {
       keep.push(watcher);
       continue;
     }
-    const current = watcher.owned && watcher.tabId ? await chrome.tabs.get(watcher.tabId).catch(() => null) : null;
-    if (current && studioChannelId(current.url) === watcher.channelId && !current.active) {
-      await chrome.tabs.remove(watcher.tabId).catch(() => {});
-    }
+    // Forget obsolete ownership; a persisted tab ID is not authority to close it.
   }
   if (keep.length !== stored.length) {
     await chrome.storage.local.set({
@@ -1490,6 +1593,9 @@ async function sendHeartbeat(extraPayload = {}) {
     await chrome.storage.sync.set({ connectorId: responsePayload.connectorId }).catch(() => {});
   }
   await chrome.storage.local.set({
+    ...(response.ok && lastStudioScan?.scanId && responsePayload.verificationReceipt?.scanId === lastStudioScan.scanId
+      ? { verificationReceipt: { scanId:lastStudioScan.scanId, endsAt:responsePayload.verificationReceipt.endsAt, appUrl:settings.appUrl } }
+      : {}),
     lastHeartbeatAt: new Date().toISOString(),
     lastHeartbeatOk: response.ok,
     lastHeartbeatResult: responsePayload
@@ -1538,8 +1644,7 @@ function buildQuietSelfTest({ settings, studioTabs, youtubeTabs, notificationWat
 }
 
 async function collectStudioTabDetails(studioTabs) {
-  const details = [];
-  for (const tab of studioTabs.slice(0, 10)) {
+  return Promise.all(studioTabs.slice(0, 10).map(async tab => {
     const base = {
       tabId: tab.id,
       tabTitle: tab.title || "",
@@ -1555,9 +1660,10 @@ async function collectStudioTabDetails(studioTabs) {
       error: ""
     };
     try {
+      if (tab.discarded || tab.frozen) throw new Error("Studio tab is sleeping.");
       await ensureContentScript(tab.id);
-      const status = await chrome.tabs.sendMessage(tab.id, { type: "studio-tab-status" });
-      details.push({
+      const status = await boundedTabCall(chrome.tabs.sendMessage(tab.id, { type: "studio-tab-status" }));
+      return {
         ...base,
       channel: status?.channel || "",
       channelId: status?.channelId || "",
@@ -1567,20 +1673,21 @@ async function collectStudioTabDetails(studioTabs) {
         bodySnippetCount: Number(status?.bodySnippetCount || 0),
         rawWindowCount: Number(status?.rawWindowCount || 0),
         finishHintCount: Number(status?.finishHintCount || 0)
-      });
+      };
     } catch (error) {
-      details.push({ ...base, ok: false, error: error.message });
+      return { ...base, ok: false, error: error.message };
     }
-  }
-  return details;
+  }));
 }
 
 async function buildLastStudioScanPayload() {
-  const local = await chrome.storage.local.get(["lastStudioScanAt", "lastStudioScanResult"]);
+  const local = await chrome.storage.local.get(["lastStudioScanAt", "lastStudioScanResult", "verificationReceipt"]);
   if (!local.lastStudioScanAt) return null;
   const result = local.lastStudioScanResult || {};
   return {
     checkedAt: local.lastStudioScanAt,
+    witnesses: result.scope?.testType === "all" && result.scanId !== local.verificationReceipt?.scanId
+      ? result.witnesses : undefined,
     scanId: result.scanId || "", jobId: result.jobId || "", receipts: result.receipts || [], status: result.status || "partial",
     totals: result.totals || {},
       tabs: Array.isArray(result.tabs)

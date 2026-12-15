@@ -256,6 +256,198 @@ test("simultaneous flush, duplicate post, and new capture do not overwrite or do
 const tab = { id: 1, status: "complete", url };
 const captured = { ok: true, events: [event], diagnostics: { url, channelId: id, readMethod: "accessibility", checkedAt: "2026-12-14T10:00:00Z" } };
 
+const heartbeat = { name: "youtube-ab-heartbeat" };
+const poll = { name: "youtube-ab-command-poll" };
+const noJob = () => ({ ok: true, job: null });
+const unread = { ok: true, events: [], diagnostics: { url, channelId: id, readMethod: "unread" } };
+
+function observeBadge(w) {
+  const state = {};
+  w.chrome.action = {
+    setBadgeText: async ({ text }) => { state.text = text; },
+    setTitle: async ({ title }) => { state.title = title; }
+  };
+  return state;
+}
+
+test("scheduled failures must repeat on one channel; only full passive recovery clears the warning", async () => {
+  const otherUrl = url.replace(id, other);
+  const config = { channels: ["Apps", "Sign"], watcherTabs: [...watcherTabs, { label: "Sign", url: otherUrl }] };
+  const sign = { ...tab, id: 2, url: otherUrl };
+  const tabs = [tab];
+  const local = {};
+  const setup = () => worker({ tabs, config, local, jobs: noJob, capture: tabId => tabId === 1 ? captured :
+    { ...captured, events: [], diagnostics: { channelId: other, url: otherUrl, readMethod: "empty" } } });
+  const w = setup();
+  const badge = observeBadge(w);
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(badge.text, "");
+  tabs.splice(0, 1, sign);
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(badge.text, "");
+  await w.runLocalScan({ type: "scan-studio-tab", channelScope: ["Apps"], openTabsOnly: true });
+  assert.equal(badge.text, "");
+  const restarted = setup();
+  const next = observeBadge(restarted);
+  await restarted.chrome.runtime.alarm(heartbeat);
+  assert.equal(next.text, "!");
+  assert.match(next.title, /Studio/);
+  tabs.splice(0, 1, tab);
+  await restarted.runLocalScan({ type: "scan-studio-tab", channelScope: ["Apps"], openTabsOnly: true });
+  assert.equal(next.text, "!");
+  await restarted.chrome.runtime.alarm(heartbeat);
+  assert.equal(next.text, "!");
+  tabs.push(sign);
+  await restarted.chrome.runtime.alarm(heartbeat);
+  assert.equal(next.text, "");
+  assert.doesNotMatch(next.title, /attention/);
+  assert.equal(restarted.requests.filter(r => r.path.endsWith("/events")).length, 0);
+});
+
+test("sleep catch-up survives a recent manual scan and coalesces simultaneous alarms", async () => {
+  const clock = fixtureClock();
+  let captures = 0;
+  const w = worker({ clock, tabs: [tab], jobs: noJob, capture: () => { captures++; return captured; } });
+  await w.chrome.runtime.alarm(heartbeat);
+  clock.time += day;
+  await w.runLocalScan({ type: "scan-studio-tab", testTypeScope: "title", openTabsOnly: true });
+  await Promise.all([w.chrome.runtime.alarm(poll), w.chrome.runtime.alarm(poll)]);
+  await w.chrome.runtime.alarm({ ...heartbeat, scheduledTime: clock.time - 1000 });
+  assert.equal(captures, 3);
+  assert.equal(w.local.lastStudioScanResult.scope.testType, "all");
+  assert.equal(w.requests.filter(r => r.path.endsWith("/events")).length, 1);
+});
+
+test("an interrupted passive scan replays once without opening tabs; worker errors replace stale success", async () => {
+  const clock = fixtureClock();
+  const local = { passiveMonitor: { running: true, checkedAt: clock.now() } };
+  const w = worker({ clock, local, jobs: noJob, profile: { openYoutubeFallback: true } });
+  let opened = 0;
+  w.chrome.tabs.create = async () => { opened++; };
+  await w.chrome.runtime.alarm(poll);
+  const scanId = local.lastStudioScanResult.scanId;
+  assert.equal(local.lastStudioScanResult.status, "partial");
+  await w.chrome.runtime.alarm(poll);
+  assert.equal(local.lastStudioScanResult.scanId, scanId);
+  assert.equal(opened, 0);
+  local.lastStudioScanResult = { status: "completed" };
+  w.chrome.tabs.query = async () => { throw new Error("tab inventory unavailable"); };
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(local.lastStudioScanResult.status, "partial");
+  assert.equal(local.passiveMonitor.warning, true);
+});
+
+test("unread menu gets one longer retry, not another delivery", async () => {
+  const w = worker({ tabs: [tab], jobs: noJob });
+  const waits = [];
+  w.chrome.tabs.sendMessage = async (_, message) => {
+    if (message.type === "studio-tab-status") return {};
+    waits.push(message.runtimeConfig.waitForRowsMs);
+    if (waits.length === 2) return captured;
+    return { ...unread, diagnostics: { ...unread.diagnostics,
+      witness: { readable: true, items: [{ text: "independent evidence" }] } } };
+  };
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.deepEqual(waits, [4500, 7000]);
+  assert.equal(w.local.lastStudioScanResult.witnesses[0].items[0].text, "independent evidence");
+  assert.equal(w.local.lastStudioScanResult.totals.received, 1);
+  assert.equal(w.local.lastStudioScanResult.totals.tabs, 1);
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(waits.length, 4);
+  assert.equal(w.local.lastStudioScanResult.status, "partial");
+  assert.equal(w.requests.filter(r => r.path.endsWith("/events")).length, 1);
+});
+
+test("stale and missing content can recover in place without tab manipulation", async () => {
+  let version = "1.1.0";
+  let injections = 0;
+  let reads = 0;
+  const w = worker({ tabs: [tab], capture: () => {
+    if (++reads === 1) throw new Error("Could not establish connection. Receiving end does not exist.");
+    return captured;
+  } });
+  const changes = [];
+  for (const key of ["update", "reload", "remove", "create"]) w.chrome.tabs[key] = () => changes.push(key);
+  w.chrome.scripting.executeScript = async ({ files }) => {
+    if (files) { injections++; version = core.EXTENSION_VERSION; }
+    return [{ result: { loaded: true, version } }];
+  };
+  const scan = await w.requestStudioScrapeGuarded();
+  assert.equal(scan.status, "completed");
+  assert.equal(reads, 2);
+  assert.equal(injections, 2);
+  assert.deepEqual(changes, []);
+  assert.equal(w.requests.filter(r => r.path.endsWith("/events")).length, 1);
+});
+
+test("a hanging watcher times out and a second tab can finish the scan", async () => {
+  const w = worker({ tabs: [tab, { ...tab, id: 2 }], capture: tabId => tabId === 1 ? new Promise(() => {}) : captured });
+  const bounded = w.boundedTabCall;
+  // Only shorten tab deadlines in the worker VM.
+  await assert.rejects(bounded(new Promise(() => {}), 5), /did not respond/);
+  w.chrome.tabs.sendMessage = async (tabId, message) => message.type === "studio-tab-status" ? {} :
+    tabId === 1 ? bounded(new Promise(() => {}), 5) : captured;
+  const scan = await w.requestStudioScrapeGuarded();
+  assert.equal(scan.status, "completed");
+  assert.match(scan.tabs[0].error, /did not respond/);
+  assert.equal(scan.receipts[0].accepted, 1);
+});
+
+test("only verified all-type captures transport bounded witnesses, independent of counts and logs", async () => {
+  const text = "private-witness".repeat(60);
+  const witness = { readable: true, items: [{ text, age: "2 hours ago", extra: "discard" }] };
+  const diagnostics = { ...captured.diagnostics, witness };
+  const w = worker({ tabs: [tab], capture: () => ({ ...captured, diagnostics }) });
+  const scan = await w.requestStudioScrapeGuarded();
+  const stored = w.local.lastStudioScanResult;
+  const expected = [{ channelId: id, readable: true, truncated: true, items: [{ text: text.slice(0, 700), age: "2 hours ago" }] }];
+  assert.deepEqual(stored.witnesses, expected);
+  assert.deepEqual(w.requests.find(r => r.path.endsWith("/heartbeat")).body.lastStudioScan.witnesses, expected);
+  assert.equal(stored.totals.candidates, 1);
+  assert.equal(stored.receipts[0].committed, true);
+  assert.doesNotMatch(JSON.stringify([scan, stored.tabs, w.local.diagnosticLog,
+    w.requests.filter(r => r.path.endsWith("/events"))]), /private-witness/);
+  for (const testTypeScope of ["title", "thumbnail"]) {
+    await w.requestStudioScrapeGuarded({ testTypeScope });
+    assert.equal(w.local.lastStudioScanResult.witnesses, undefined);
+  }
+  diagnostics.channelId = other;
+  await w.requestStudioScrapeGuarded();
+  assert.deepEqual(w.local.lastStudioScanResult.witnesses, []);
+  assert.doesNotMatch(JSON.stringify(w.local.diagnosticLog), /private-witness/);
+});
+
+test("acknowledged samples stop uploading and the deadline disables only the extra reader", async () => {
+  const witness = { readable:true,items:[{text:event.rawText,age:"2 hours ago"}] };
+  const w = worker({tabs:[tab],capture:()=>({...captured,diagnostics:{...captured.diagnostics,witness}})});
+  await w.requestStudioScrapeGuarded();
+  const scan = await w.buildLastStudioScanPayload();
+  assert.equal(scan.witnesses.length,1);
+  w.local.verificationReceipt = {scanId:scan.scanId,endsAt:"2020-01-01T12:00:00Z",appUrl:"https://example.invalid"};
+  assert.equal((await w.buildLastStudioScanPayload()).witnesses,undefined);
+  const next = await w.requestStudioScrapeGuarded();
+  assert.equal(next.status,"completed");
+  assert.equal(w.local.lastStudioScanResult.witnesses,undefined);
+  assert.equal((await w.buildLastStudioScanPayload()).receipts.length,1);
+});
+
+test("witness limits are per exact channel and per scan; overflow is never treated as complete", () => {
+  const targets = Array.from({ length: 5 }, (_, index) => ({ label: "Channel " + index, channelId: id + index }));
+  const tabs = targets.map(({ channelId }) => ({ captureVerified: true, expectedChannelId: channelId,
+    diagnostics: { channelId, witness: { readable: true,
+      items: Array.from({ length: 61 }, (_, i) => ({ text: "row " + i, age: "Today" })) } } }));
+  const options = { watcherTabs: targets, scope: { testType: "all", channels: targets.map(t => t.label) } };
+  const rows = core.scanWitnesses([...tabs, ...tabs], options);
+  assert.deepEqual(rows.map(row => row.items.length), [60, 60, 60, 20, 0]);
+  assert.ok(rows.every(row => row.truncated));
+  tabs[0].captureVerified = false;
+  tabs[1].identityConflict = true;
+  tabs[2].diagnostics.witness.channelId = other;
+  tabs[3].diagnostics.channelId = other;
+  options.scope.channels.pop();
+  assert.deepEqual(core.scanWitnesses(tabs, options), []);
+});
+
 test("popup disconnect does not own the scan; unnamed Studio channel is verified and heartbeat carries receipt", async () => {
   const w = worker({ tabs: [tab], capture: () => captured });
   w.dispatch({ type: "scan-studio-tab" }, {}, () => {});
@@ -402,7 +594,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.0.0");
+  assert.equal(manifest.version, "2.1.0");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

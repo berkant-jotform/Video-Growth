@@ -17,6 +17,55 @@
 .topbar .topbar-actions {margin-left:auto}
 .topbar .icon-button {background:none; border:0; color:var(--muted)}
 .detector-workspace {font-variant-numeric:tabular-nums}
+
+/* Shared with the Review comparison column. */
+.drawer .finish-evidence { margin-top: 18px; }
+.drawer .detail-status { flex-wrap: wrap; }
+.finish-evidence {
+  --evidence-ink: var(--text);
+  min-width: 0;
+  border-block: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.finish-evidence.is-disputed { --evidence-ink: var(--amber); }
+.finish-evidence summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 4px 10px;
+  padding-block: 12px;
+  color: var(--evidence-ink);
+  list-style: none;
+  cursor: pointer;
+}
+.finish-evidence summary::-webkit-details-marker { display: none; }
+.finish-evidence summary strong { font-size: 14px; font-weight: 650; }
+.finish-evidence summary span { grid-column: 1 / -1; color: color-mix(in srgb, var(--text) 76%, var(--muted)); }
+.finish-evidence summary svg { color: var(--muted); }
+.finish-evidence summary:is(:hover, :focus-visible) svg { color: var(--accent-strong); }
+.finish-evidence summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.finish-evidence[open] summary svg { transform: rotate(180deg); }
+.finish-evidence .evidence-body { padding-bottom: 14px; }
+.finish-evidence dl { display: grid; gap: 7px; margin: 0; }
+.finish-evidence dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 12px; }
+.finish-evidence :is(dt, figcaption) { color: var(--muted); }
+.finish-evidence dd { margin: 0; min-width: 0; }
+.finish-evidence figure { margin: 12px 0 0; }
+.finish-evidence blockquote {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: 11px;
+  margin: 5px 0 0;
+  white-space: pre-wrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .finish-evidence summary svg { transition: transform 160ms ease-out, color 120ms; }
+  .finish-evidence[open] .evidence-body { animation: evidence-reveal 160ms ease-out; }
+  @keyframes evidence-reveal { from { opacity: .4; transform: translateY(-3px); } }
+}
 .detector-workspace .detector-command-center, .detector-workspace .review-queue-panel {
   background:none; border:0; box-shadow:none; padding:0; overflow:visible; min-width:0;
 }
