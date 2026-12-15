@@ -285,3 +285,51 @@ test("an old search-only Date Picker suggestion does not supply the card link or
   assert.equal(run.uncertainVideo,true);
   assert.deepEqual([run.videoId,run.studioUrl,run.currentYoutubeThumbnailUrl],["","",""]);
 });
+
+test("recovered dates retire only stale previous-day aliases in this scan", async () => {
+  const { retireShiftedAliases } = await import("../lib/scan-projection.js");
+  await sql`INSERT INTO logical_tests(test_id) VALUES ('ads-row')`;
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+      row_number,test_type,status,start_date,last_seen_scan_id,source_payload)
+    VALUES ('ads-new','ads-row','AdTest00001','title','book','Inventory',2,'title','result_logged',
+        '2025-10-22','restore','{"datePrecision":{"start":"explicit"}}'),
+      ('ads-older',null,'AdTest00001','title','book','Other',5,'title','running','2025-10-21','earlier','{}')`;
+  await sql`INSERT INTO test_identity_aliases(alias_id,test_id,alias_type,alias_value)
+    VALUES ('shifted','ads-row','video-date','video-date:AdTest00001:title:2025-10-21'),
+           ('correct','ads-row','video-date','video-date:AdTest00001:title:2025-10-22')`;
+  assert.equal(await retireShiftedAliases(sql,"restore"),0);
+  await sql`UPDATE test_runs SET status='source_removed' WHERE test_run_id='ads-older'`;
+  assert.equal(await retireShiftedAliases(sql,"unrelated"),0);
+  assert.equal(await retireShiftedAliases(sql,"restore"),1);
+  assert.equal(await retireShiftedAliases(sql,"restore"),0);
+  assert.deepEqual(await sql`SELECT alias_id,active FROM test_identity_aliases WHERE test_id='ads-row' ORDER BY alias_id`,
+    [{alias_id:"correct",active:true},{alias_id:"shifted",active:false}]);
+});
+
+test("a previously reviewed title shields only a replay, not a new test or an undone choice", async () => {
+  const { historicalReplayIds } = await import("../lib/historical-replay-projection.js");
+  const channel = "UC_history_fixture";
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,
+    row_number,test_type,status,first_seen_at,video_title,youtube_channel_id)
+    VALUES ('actual','actual-id','TitleX00001','app_registry','','',0,'title','needs_review',
+      '2026-11-20','A complete title before changing it',${channel}),
+      ('repeated','repeated-id','OtherX00001','app_registry','','',0,'unknown','needs_review',
+      '2026-12-15','A complete title before changing it',${channel})`;
+  await sql`INSERT INTO test_actions(action_id,test_run_id,test_id,actor_name,action,created_at)
+    VALUES ('old-choice','actual','actual-id','Q','B','2026-11-25T12:12:00Z')`;
+  await sql`INSERT INTO finish_events(event_id,event_hash,source,processing_status,test_run_id,test_id,
+      channel_id,video_id,matched_confidence,raw_text,notification_age,observed_at,notification_url,payload)
+    VALUES ('old-page','old-page','studio_page_status','ignored','',null,${channel},'TitleX00001',
+        'filtered_noise','A/B Testing titles Results ready','','2026-11-25T10:36:00Z',
+        'https://studio.youtube.com/video/TitleX00001/edit','{}'),
+      ('repeat','repeat','studio_bell','matched','repeated','repeated-id',${channel},'OtherX00001',
+        'search','A/B test performed well for all A complete title before changing it: Results with very similar performance.',
+        '3 weeks ago','2026-12-15T07:00:00Z','','{"evidenceVideoId":"","youtubeResolution":{"source":"youtube_search","title":"Another video"}}')`;
+  const hidden = async () => (await historicalReplayIds(sql,[{testRunId:"repeated"}])).has("repeated");
+  assert.equal(await hidden(),true);
+  await sql`UPDATE finish_events SET notification_age='1 day ago' WHERE event_id='repeat'`;
+  assert.equal(await hidden(),false);
+  await sql`UPDATE finish_events SET notification_age='3 weeks ago' WHERE event_id='repeat'`;
+  await sql`UPDATE test_actions SET undone_at=NOW() WHERE action_id='old-choice'`;
+  assert.equal(await hidden(),false);
+});

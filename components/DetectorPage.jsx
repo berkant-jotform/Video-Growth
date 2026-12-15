@@ -1594,7 +1594,7 @@ function DetectorHealthIndicators({ lastSuccessfulScan, failedScan, connectorSta
     : scanAge > 24 * 60 * 60 * 1000
       ? "Queue is stale"
       : cachedSourceCount
-        ? "Queue has cached data"
+        ? "Some sources unavailable"
         : "Queue is fresh";
   const active = connectorStatus.filter((item) => item.active);
   const studioTone = active.length ? "ok" : connectorConfigured ? "warn" : "neutral";
@@ -1637,8 +1637,10 @@ function QueueTrustState({ operation, scan, recentPassiveStudioData = false }) {
       ) : null}
       {cachedWarnings.length ? (
         <span className="cached-source">
-          <strong>Cached source in use</strong>
-          {cachedWarnings.length} source warning{cachedWarnings.length === 1 ? "" : "s"} · Earlier rows may be stale.
+          <strong>Incomplete sheet coverage</strong>
+          {cachedWarnings.some(message => /no cached rows available/i.test(message))
+            ? "A linked workbook is unavailable and has no cached rows. Other sources still update."
+            : `${cachedWarnings.length} source warning${cachedWarnings.length === 1 ? "" : "s"}. Earlier rows may be stale.`}
         </span>
       ) : null}
     </div>

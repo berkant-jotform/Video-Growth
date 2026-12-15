@@ -489,8 +489,14 @@ function SourceTabManager({ tabs, policyJson, excludedJson, onChange }) {
                 <span className="source-tab-identity">
                   <strong>{tab.title}</strong>
                   <em>{tab.sourceKind === "thumbnail" ? "Thumbnail source" : "Title source"}{tab.linkedFrom ? ` · linked from ${tab.linkedFrom}` : ""}</em>
+                  {tab.unavailableLinks?.map((id, index) => (
+                    <a key={id} href={`https://docs.google.com/spreadsheets/d/${encodeURIComponent(id)}/edit`}
+                      target="_blank" rel="noopener noreferrer">
+                      Open unavailable workbook{tab.unavailableLinks.length > 1 ? ` ${index + 1}` : ""} <ExternalLink size={12} />
+                    </a>
+                  ))}
                 </span>
-                <div className="source-tab-mode-picker" aria-label={`Lifecycle for ${tab.title}`}>
+                {tab.manualComparison ? <span>Comparison only</span> : <div className="source-tab-mode-picker" aria-label={`Lifecycle for ${tab.title}`}>
                   {[
                     ["active", "Active"],
                     ["archive", "Archive"],
@@ -506,9 +512,11 @@ function SourceTabManager({ tabs, policyJson, excludedJson, onChange }) {
                       {label}
                     </button>
                   ))}
-                </div>
+                </div>}
                 <small className="source-tab-effect">
-                  {systemExcluded
+                  {tab.manualComparison
+                    ? "Manual before/after comparison. Kept out of YouTube test results."
+                    : systemExcluded
                     ? `Automatically ignored · ${tab.exclusionReason}`
                     : mode === "archive"
                       ? "History retained · no scanning or alerts"
