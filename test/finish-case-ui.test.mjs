@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import * as review from "../lib/review-session.mjs";
 import * as cases from "../lib/case-review.mjs";
 import { studioDestination } from "../lib/studio-url.mjs";
-import { finishEvidence } from "../lib/finish-evidence.mjs";
+import { evidenceTiming, finishEvidence } from "../lib/finish-evidence.mjs";
 import { filterHistoryItems } from "../lib/history-filters.mjs";
 import { countNewToday, matchesFinishWindow } from "../lib/detector-dates.mjs";
 import { matchesDetectorScope, notificationDelta, runFinishCheckWorkflow } from "../lib/finish-check-workflow.mjs";
@@ -128,14 +128,69 @@ test("an explicit correction needs the exact video, channel, type and undecided 
   }
 });
 
-test("both possible cards render case controls and never link a guessed video", async () => {
+async function loadCases() {
   const require = createRequire(import.meta.url);
   const { core, presetReact } = require("next/dist/compiled/babel/bundle");
-  const source = await readFile(new URL("../components/FinishCase.jsx", import.meta.url), "utf8");
-  const { code } = core().transformSync(source.replace(/^import [^;]+;/gm, "").replace(/^export /gm, ""),
-    { configFile: false, babelrc: false, presets: [presetReact()] });
-  const PossibleCard = vm.runInNewContext(code + "\nPossibleCard",
-    { React, ...React, ...require("lucide-react"), ...cases, ...review, studioDestination });
+  const scope = { React, ...React, ...require("lucide-react"), ...cases, ...review, studioDestination, finishEvidence, evidenceTiming };
+  async function compile(name, output = name) {
+    const source = await readFile(new URL("../components/" + name + ".jsx", import.meta.url), "utf8");
+    const { code } = core().transformSync(source.replace(/^import [^;]+;/gm, "").replace(/^export (default )?/gm, ""),
+      { configFile: false, babelrc: false, presets: [presetReact()] });
+    return vm.runInNewContext(code + "\n" + output, scope);
+  }
+  scope.CaseHistory = await compile("CaseHistory");
+  scope.FinishEvidence = await compile("FinishEvidence");
+  return compile("FinishCase", "({PossibleCard, CaseDecision, CaseFacts})");
+}
+
+test("possible finishes show the decision before collapsed history, source and correction", async () => {
+  const { CaseDecision, PossibleCard, CaseFacts } = await loadCases();
+  const match = { testType:"title", bestFit:true, closed:true, finishDate:"2026-06-16",
+    sheetLabel:"No clear winner", variants:[], problems:[] };
+  const run = { ...signal, verificationStatus:"unresolved", verificationVideoId:"XgdUcA-kzrc",
+    recommendation:{ action:"Already handled", studioResult:"Not enough views" },
+    candidateRanges:[{...match,bestFit:false,testType:"thumbnail"}, match] };
+  const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, {run:{...run,...props}}));
+  const html = render(CaseDecision);
+  assert.match(html,/Likely already handled.*Title test ended Jun 16, 2026.*Studio: Not enough views.*Sheet: No clear winner/);
+  assert.match(html,/Why am I seeing this\?.*2 tests could match.*timing and result point to this title test.*Already handled.*<details/);
+  assert.match(render(CaseFacts),/2 tests could match.*matching result.*No later test/);
+  assert.match(html,/Only if there was no later test.*Still running.*Compare 2 tests.*Source and verification.*Advanced correction/);
+  assert.doesNotMatch(html, /<details[^>]* open/);
+  assert.match(render(PossibleCard), /Likely already handled.*2 tests could match.*Title test ended Jun 16.*No later test/);
+  for (const patch of [{possibleRetest:true},{uncertainVideo:true},{verificationStatus:"pending"},
+    {candidateRanges:[match,{...match,closed:false}]},{candidateRanges:[{...match,problems:["Conflict"]}]}]) {
+    assert.doesNotMatch(render(CaseDecision,patch), /data-handled="true"|Likely already handled/);
+    assert.doesNotMatch(render(PossibleCard,patch), /Likely already handled/);
+  }
+});
+
+test("uncertainty and next step are visible without expanding a section in either layout", async () => {
+  const { CaseDecision, PossibleCard } = await loadCases();
+  const base = {...signal, verificationVideoId:"XgdUcA-kzrc", verificationStatus:"unresolved",
+    recommendation:{ action:"Open Studio" }, candidateRanges:[] };
+  for (const [patch, explanation, step] of [
+    [{}, "no clear sheet match", "Verify the test"],
+    [{possibleRetest:true}, "previous test is closed", "later start date"],
+    [{verificationStatus:"pending"}, "without a clear match", "Wait for the check"],
+    [{uncertainVideo:true}, "video is uncertain", "Find the exact video"],
+    [{candidateRanges:[{closed:true}]}, "refer to a closed test", "Check for a later test"],
+    [{candidateRanges:[{closed:false}]}, "no recorded completion", "still running"],
+    [{candidateRanges:[{},{}]}, "2 tests on this video", "Compare test dates"],
+    [{candidateRanges:[{problems:["Conflict"]}]}, "dates or results conflict", "Check the original"],
+    [{evidenceDisputed:true}, "different outcomes", "Check the original"]
+  ]) {
+    const run = { ...base, ...patch };
+    for (const [Component,board] of [[PossibleCard,false],[PossibleCard,true],[CaseDecision,false]]) {
+      const markup = renderToStaticMarkup(React.createElement(Component,{run,board})).split("<details")[0];
+      assert.ok(markup.includes(explanation) && markup.includes(step), explanation);
+      assert.doesNotMatch(markup, /Likely already handled/);
+    }
+  }
+});
+
+test("both possible cards render case controls and never link a guessed video", async () => {
+  const {PossibleCard} = await loadCases();
   const run = { ...signal, possibleRetest: true, videoId: "abc_DEF-123", uncertainVideo: true };
   for (const board of [true, false]) {
     const html = renderToStaticMarkup(React.createElement(PossibleCard, { run, board }));

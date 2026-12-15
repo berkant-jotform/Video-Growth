@@ -3,14 +3,14 @@
 import { studioDestination } from "@/lib/studio-url.mjs";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, RefreshCw, RotateCcw, Undo2 } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, ExternalLink, Image as ImageIcon, ListChecks, RefreshCw, RotateCcw, SkipForward, Type, Undo2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import FinishEvidence from "@/components/FinishEvidence.jsx";
-import { CaseControls, CaseFacts } from "@/components/FinishCase.jsx";
-import CaseHistory from "@/components/CaseHistory.jsx";
+import { CaseControls, CaseDecision, CaseFacts } from "@/components/FinishCase.jsx";
 import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { evidenceTiming } from "@/lib/finish-evidence.mjs";
-import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
+import { reviewActionLabel } from "@/lib/review-outcomes.mjs";
+import OutcomePicker, { reportedOutcome } from "@/components/OutcomePicker.jsx";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, reviewChannel, reviewCursor,
   REVIEW_TYPES as TYPES, reviewType,
@@ -20,7 +20,6 @@ import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
 const REVIEW_CHANNEL_KEY = "youtube-ab-review-channel";
 const REVIEW_TYPE_KEY = "youtube-ab-review-type";
-const OTHER_OUTCOMES = REVIEW_OUTCOMES.filter(([value]) => !["A", "B", "C"].includes(value));
 
 export default function ReviewSessionPage({ session }) {
   const [runs, setRuns] = useState([]);
@@ -92,7 +91,8 @@ export default function ReviewSessionPage({ session }) {
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok || !Array.isArray(payload.runs)) throw new Error(payload.error || "Could not load review queue.");
       if (id !== requestId.current) return null;
-      const updated = payload.runs.map((item) => ({ ...item, testType: reviewType(item) }));
+      const updated = payload.runs.map((item) => ({ ...item, testType: reviewType(item),
+        channelLogo: payload.channelLogos?.[reviewChannel(item)] }));
       const open = new Set(buildReviewQueue(updated).map(reviewKey));
       const retained = restart ? [] : retainedReviewSkips(runs, updated, skipped);
       const next = reviewSession(updated, scope, retained, []).queue;
@@ -305,18 +305,20 @@ export default function ReviewSessionPage({ session }) {
     ["studio_explicit", "sheet_explicit"].includes(run.resultEvidence) &&
     ["winner", "performed_same", "inconclusive"].includes(run.result);
   const variants = run ? reviewVariants(run) : [];
-  const otherChoice = variants.includes(choice) ? "" : choice;
+  const gallery = variants.some(key => run.thumbnailPreviews?.[key]);
+  const reported = reportedOutcome(run);
+  const timing = run && !possible ? evidenceTiming(run).filter(([name]) => name !== "Observed by detector") : [];
 
   return (
     <AppShell session={session} active="review">
       <main className="workspace review-workspace rs" aria-busy={busy}>
         <header className="rs-heading">
-          <h1>Review session</h1>
+          <h1><ListChecks size={24}/>Review session</h1>
           <div className="rs-progress">
             <div className="rs-counts">
               <span><b>{queue.length}</b> remaining</span>
-              <span><b>{deferred.length}</b> skipped</span>
-              <span><b>{handled}</b> handled</span>
+              <span><Clock3 size={13}/><b>{deferred.length}</b> skipped</span>
+              <span><CheckCircle2 size={13}/><b>{handled}</b> handled</span>
             </div>
             <div className="rs-track" role="progressbar" aria-label="Session progress"
               aria-valuenow={progressPercent} aria-valuetext={`${handled} of ${total} handled`}>
@@ -334,15 +336,19 @@ export default function ReviewSessionPage({ session }) {
         </header>
 
         <div className="rs-toolbar">
-          <select aria-label="Channel" value={channel} disabled={busy}
-            onChange={(event) => { setChannel(event.target.value); navigate(null); }}>
-            <option value="all">All channels</option>
-            {channels.map((item) => <option key={item} value={item}>{item}</option>)}
-          </select>
+          <div className="rs-scope">
+            <select aria-label="Channel" value={channel} disabled={busy}
+              onChange={(event) => { setChannel(event.target.value); navigate(null); }}>
+              <option value="all">All channels</option>
+              {channels.map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+            <ChevronDown size={15} aria-hidden="true"/>
+          </div>
           <div className="rs-types" role="group" aria-label="Test type">
             {TYPES.map((type) => (
               <button key={type} type="button" disabled={busy} aria-pressed={testType === type}
                 onClick={() => { if (type !== testType) { setTestType(type); navigate(null); } }}>
+                {type === "title" ? <Type size={15}/> : type === "thumbnail" ? <ImageIcon size={15}/> : null}
                 {titleCase(type)}
               </button>
             ))}
@@ -379,32 +385,30 @@ export default function ReviewSessionPage({ session }) {
         {run ? (
           <article className="rs-review" aria-labelledby="rs-title">
             <header className="rs-meta">
-              <div className="rs-channel">
-                {run.youtubeChannelThumbnailUrl
-                  ? <img src={run.youtubeChannelThumbnailUrl} alt="" />
-                  : <span>{channelInitials(reviewChannel(run))}</span>}
-                <strong>{reviewChannel(run)}</strong>
-              </div>
-              <span>{run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}</span>
-              <span>{possible || run.caseReason ? "Studio signal" : run.unregistered ? "Unmatched Studio signal" : run.sourceKind === "app_registry" ? "Studio only" : "Sheet linked"}</span>
-              <strong className={`rs-result ${possible || run.evidenceDisputed || conflict ? "rs-warning" : verified ? "rs-verified" : ""}`}>
+              <ReviewChannel run={run} key={reviewChannel(run)}/>
+              {!possible && <span className={"rs-kind rs-" + run.testType + "-test"}>
+                {run.testType === "title" ? <Type size={15}/> : run.testType === "thumbnail" ? <ImageIcon size={15}/> : null}
+                {run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}
+              </span>}
+              {!possible && (run.unregistered || run.sourceKind === "app_registry") && <span>Studio only</span>}
+              <strong className={`rs-result ${possible || run.evidenceDisputed || conflict ? "rs-warning" :
+                verified ? run.result === "inconclusive" ? "rs-warning" : "rs-verified" : ""}`}>
                 {possible || run.evidenceDisputed || conflict ? <AlertTriangle size={15} /> : verified ? <CheckCircle2 size={15} /> : null}
-                {reviewResultLabel(run)}
+                {verified && run.result !== "winner" && <span>{run.resultEvidence === "studio_explicit" ? "Studio" : "Sheet"}</span>}
+                {conflict ? "Decision conflict" : reviewResultLabel(run)}
               </strong>
             </header>
 
             <div className="rs-comparison" key={reviewKey(run)}>
               <section className="rs-video">
-                {run.currentYoutubeThumbnailUrl || (possible && run.inspectionThumbnailUrl) ? (
-                  <img className="rs-thumbnail" src={run.currentYoutubeThumbnailUrl || run.inspectionThumbnailUrl} alt="Current YouTube thumbnail" />
-                ) : null}
+                <VideoPreview run={run}/>
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
-                {(possible || run.caseReason) && <CaseFacts run={run}/>}
+                {!possible && <>
                 {run.uncertainVideo && <p className="rs-message rs-warning">
                   Studio reported a finish, but the video ID is unverified. Check the exact title in the channel before saving a decision.
                 </p>}
                 <dl className="rs-timing">
-                  {evidenceTiming(run).map(([label, value]) => (
+                  {timing.map(([label, value]) => (
                     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
                   ))}
                 </dl>
@@ -413,13 +417,12 @@ export default function ReviewSessionPage({ session }) {
                   <ExternalLink size={16} />{destination.includes("/channel/") ? "Open channel in Studio" :
                     !destination.includes("/video/") ? "Studio home" : openedStudioRun === reviewKey(run) ? "Reopen Studio" : "Open Studio"}
                 </a>
-                <FinishEvidence run={run} compact />
+                </>}
               </section>
 
               <section className="rs-choices" aria-label="Review decision">
-                {possible && <div className="rs-choices-title"><h3>Resolve this signal</h3></div>}
-                {possible && <CaseHistory run={run}/>}
-                {!possible && <>
+                {possible ? <CaseDecision key={run.caseRevision} run={run} busy={locked} onResolve={resolveCase}
+                  opened={openedStudioRun === reviewKey(run)} onStudioOpen={() => setOpenedStudioRun(reviewKey(run))}/> : <>
                 {run.evidenceDisputed || conflict ? (
                   <div className="rs-message rs-warning">
                     <AlertTriangle size={16} />
@@ -429,10 +432,10 @@ export default function ReviewSessionPage({ session }) {
                   </div>
                 ) : null}
                 <div className="rs-choices-title">
-                  <h3>Review decision</h3>
+                  <h3>Record outcome</h3>
                   {variants.some((slot) => formatReviewShare(run.watchTimeShare?.[slot])) ? <span>Watch time share</span> : null}
                 </div>
-                <div role="group" aria-label="Select variant" className="rs-variants">
+                <div role="group" aria-label="Select variant" className={`rs-variants${gallery ? " rs-gallery" : ""}`}>
                   {variants.map((slot) => {
                     const preview = run.thumbnailPreviews?.[slot];
                     const share = formatReviewShare(run.watchTimeShare?.[slot]);
@@ -440,19 +443,16 @@ export default function ReviewSessionPage({ session }) {
                       <button key={slot} type="button" className={`rs-variant option-${slot.toLowerCase()}`} disabled={locked}
                         aria-pressed={choice === slot} onClick={() => setChoice(slot)}>
                         <b>{slot}</b>
-                        {preview ? <img src={preview} alt={`Thumbnail ${slot}`} /> : null}
-                        <span>{run.options?.[slot] || (!preview ? `Variant ${slot}` : "")}</span>
+                        {gallery && <VariantPreview key={preview} src={preview} slot={slot}/>}
+                        <span>{run.options?.[slot] || (!gallery ? `Variant ${slot}` : "")}</span>
+                        {reported === slot && <small>{run.resultEvidence === "studio_explicit" ? "Studio" : "Sheet"}</small>}
                         {share ? <strong>{share}</strong> : null}
                         {choice === slot ? <Check size={17} /> : <i />}
                       </button>
                     );
                   })}
                 </div>
-                <select className="rs-other" value={otherChoice} disabled={locked} aria-label="Other outcome"
-                  onChange={(event) => setChoice(event.target.value)}>
-                  <option value="">Other outcome</option>
-                  {OTHER_OUTCOMES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                </select>
+                <OutcomePicker run={run} value={choice} onChange={setChoice} disabled={locked}/>
                 {needsRetest ? (
                   <label className="rs-retest">
                     <input type="checkbox" checked={retestRun === run.testRunId} disabled={locked}
@@ -460,17 +460,25 @@ export default function ReviewSessionPage({ session }) {
                     I verified this is a separate retest in Studio.
                   </label>
                 ) : null}
+                <div className="rs-footer">
+                  <button type="button" disabled={locked} onClick={skipCurrent}><SkipForward size={16} />Skip for now</button>
+                  <button type="button" className="rs-primary" disabled={disabled || !choice} onClick={() => complete(choice)}>
+                    <Check size={17} />{saving && saving !== "UNDO" ? "Saving..." : conflict ? "Save correction" : "Save decision"}
+                  </button>
+                </div>
                 </>}
-                {run.caseId && <CaseControls key={run.caseRevision} run={run} onResolve={resolveCase} busy={locked}/>}
               </section>
             </div>
 
-            <footer className="rs-footer">
-              <button type="button" disabled={locked} onClick={skipCurrent}><Clock3 size={16} />Skip for now</button>
-              {!possible && <button type="button" className="rs-primary" disabled={disabled || !choice} onClick={() => complete(choice)}>
-                <Check size={17} />{saving && saving !== "UNDO" ? "Saving..." : conflict ? "Save correction" : "Save decision"}
-              </button>}
-            </footer>
+            {possible ? <footer className="rs-defer">
+              <button type="button" disabled={locked} onClick={skipCurrent}><SkipForward size={16} />Skip for now</button>
+            </footer> : <footer className="rs-secondary" key={"details:" + reviewKey(run)}>
+              <FinishEvidence run={run} compact expandedFacts>
+                {run.caseReason && <CaseFacts run={run}/>}
+                {run.sheetName && <p>Sheet linked</p>}
+              </FinishEvidence>
+              {run.caseId && <CaseControls key={run.caseRevision} run={run} onResolve={resolveCase} busy={locked}/>}
+            </footer>}
           </article>
         ) : null}
 
@@ -497,6 +505,29 @@ export default function ReviewSessionPage({ session }) {
       </main>
     </AppShell>
   );
+}
+
+function ReviewChannel({ run }) {
+  const [failed, setFailed] = useState([]);
+  const src = [run.channelLogo, run.youtubeChannelThumbnailUrl].find(url => url && !failed.includes(url));
+  return <div className="rs-channel">
+    {src ? <img src={src} alt="" onError={() => setFailed(previous => [...previous, src])}/> :
+      <span>{channelInitials(reviewChannel(run))}</span>}
+    <strong>{reviewChannel(run)}</strong>
+  </div>;
+}
+
+function VideoPreview({ run }) {
+  const src = run.currentYoutubeThumbnailUrl || (run.queueStatus === "possible_finish" && run.inspectionThumbnailUrl);
+  const [failed, setFailed] = useState("");
+  if (!src || src === failed) return null;
+  return <img className="rs-thumbnail" src={src} alt="Current YouTube thumbnail" onError={() => setFailed(src)}/>;
+}
+
+function VariantPreview({ src, slot }) {
+  const [failed, setFailed] = useState(false);
+  return failed || !src ? <span className="rs-no-preview">Preview unavailable</span> :
+    <img src={src} alt={`Thumbnail ${slot}`} onError={() => setFailed(true)}/>;
 }
 
 function videoName(run) {

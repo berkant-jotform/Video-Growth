@@ -5,6 +5,7 @@ import { CheckCircle2, Download, ExternalLink, History, Pencil, RefreshCw, Searc
 import AppShell from "@/components/AppShell.jsx";
 import { CASE_ACTIONS } from "@/lib/case-review.mjs";
 import { REVIEW_OUTCOMES, reviewActionLabel, reviewOutcomeValue } from "@/lib/review-outcomes.mjs";
+import OutcomePicker from "@/components/OutcomePicker.jsx";
 import HistoryExportDrawer from "@/components/HistoryExportDrawer.jsx";
 import {
   displayHistoryChannel,
@@ -348,14 +349,13 @@ export default function HistoryPage({ session }) {
                   event.preventDefault();
                   saveCorrection(item);
                 }} onKeyDown={(event) => { if (event.key === "Escape") cancelCorrection(); }}>
-                  <label>
-                    Corrected outcome
-                    <select autoFocus value={correction} disabled={saving} onChange={(event) => setCorrection(event.target.value)}>
-                      {REVIEW_OUTCOMES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-                      <option value="NO_CLEAR">No clear winner (legacy)</option>
-                      <option value="SKIP">Skip (legacy)</option>
-                    </select>
-                  </label>
+                  <OutcomePicker value={correction} disabled={saving} onChange={setCorrection}
+                    variants={["A","B","C"]} autoFocus/>
+                  <div className="history-change">
+                    <div aria-live="polite">
+                      <span>Saved decision<strong>{reviewActionLabel(item.action.action,item.action.note)}</strong></span>
+                      <span>Correction<strong>{changedOutcome(item,correction) ? reviewActionLabel(correction) : "No change"}</strong></span>
+                    </div>
                   {item.possibleRetest ? (
                     <label className="history-retest">
                       <input type="checkbox" checked={retestChecked} disabled={saving}
@@ -369,6 +369,7 @@ export default function HistoryPage({ session }) {
                   </button>
                   <button className="icon-button" type="button" disabled={saving} onClick={cancelCorrection}
                     aria-label="Cancel correction" title="Cancel correction"><X size={16} /></button>
+                  </div>
                 </form>
               ) : null}
             </article>

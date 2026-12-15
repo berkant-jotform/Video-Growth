@@ -2,7 +2,8 @@
 import useBrowserMonitoring from "./useBrowserMonitoring";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { REVIEW_OUTCOMES, reviewActionLabel } from "@/lib/review-outcomes.mjs";
+import { reviewActionLabel } from "@/lib/review-outcomes.mjs";
+import OutcomePicker from "@/components/OutcomePicker.jsx";
 import { LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
 import {
   ArrowRight,
@@ -47,8 +48,7 @@ import { selectConnectorTarget } from "@/lib/connector-routing.mjs";
 import { matchesDetectorSearch } from "@/lib/detector-filters.mjs";
 import { countNewToday, HISTORICAL_MANUAL_DAYS, istanbulDay, manualCheckView, matchesFinishWindow } from "@/lib/detector-dates.mjs";
 import { reviewChannel, reviewKey, reviewVariants, scopedTests } from "@/lib/review-session.mjs";
-import { CaseControls, CaseFacts, PossibleCard } from "@/components/FinishCase.jsx";
-import CaseHistory from "@/components/CaseHistory.jsx";
+import { CaseControls, CaseDecision, CaseFacts, PossibleCard } from "@/components/FinishCase.jsx";
 import { caseSaveNotice, resolveFinishCase } from "@/lib/case-review.mjs";
 import { pruneChannelFilters } from "@/lib/scan-scope.mjs";
 import {
@@ -86,11 +86,6 @@ const SECTION_LABELS = {
 
 const OTHER_CHANNELS_LABEL = "Other channels";
 
-const ACTIONS = [
-  ...REVIEW_OUTCOMES.map(([value, label]) => ({ value, label })),
-  { value: "NO_CLEAR", label: "No clear (unspecified)" },
-  { value: "SKIP", label: "Skip" }
-];
 
 const CHANNEL_ACCENTS = new Map([
   ["Jotform", "#c5162e"],
@@ -2667,7 +2662,6 @@ function CardVisual({ run, result }) {
 
 function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onResolve, quickSaving }) {
   const possible = run.queueStatus === "possible_finish";
-  const destination = studioDestination(run);
   return (
     <aside className="drawer">
       <button className="icon-button drawer-close" onClick={onClose} title="Close details">
@@ -2675,9 +2669,22 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
       </button>
       <p className="eyebrow">{displayChannel(run)}</p>
       <h2>{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Unidentified Studio signal"}</h2>
+      {possible ?
+        <CaseDecision key={run.caseId + ":" + run.caseRevision} run={run} opened={opened} onStudioOpen={onStudioOpen}
+          busy={Boolean(quickSaving)} onResolve={onResolve}/> :
+        <TestDetails run={run} opened={opened} onStudioOpen={onStudioOpen} onAcceptMatch={onAcceptMatch}
+          onResolve={onResolve} quickSaving={quickSaving}/>}
+    </aside>
+  );
+}
+
+function TestDetails({ run, opened, onStudioOpen, onAcceptMatch, onResolve, quickSaving }) {
+  const destination = studioDestination(run);
+  return (
+    <>
       <div className="detail-status">
         <span className={`badge ${statusKey(run)}`}>{SECTION_LABELS[statusKey(run)] || titleCase(statusKey(run))}</span>
-        <strong>{possible ? run.possibleRetest ? "Possible retest" : "Unconfirmed" : evidenceResultLabel(run)}</strong>
+        <strong>{evidenceResultLabel(run)}</strong>
       </div>
       <a
         className={`studio-button wide${opened ? " opened" : ""}`}
@@ -2689,23 +2696,22 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
         {opened ? <Check size={18} /> : <ExternalLink size={18} />}
         {opened ? "Opened Studio" : destination.includes("/video/") ? "Open Studio" : destination.includes("/channel/") ? "Open channel" : "Open Studio home"}
       </a>
-      {run.caseId && (possible || (run.queueStatus === "confirmed_finished" && run.finishEventId)) && <>
+      {run.caseId && run.queueStatus === "confirmed_finished" && run.finishEventId && <>
         <CaseFacts run={run}/>
-        <CaseHistory run={run}/>
         <CaseControls key={run.caseId + ":" + run.caseRevision} run={run} busy={Boolean(quickSaving)} onResolve={onResolve}/>
       </>}
-      <FinishEvidence run={run} compact={possible} />
+      <FinishEvidence run={run} />
       <div className="detail-grid">
         <Info label="Video ID" value={destination.includes("/video/") ? run.videoId || run.verificationVideoId : "Not identified"} />
         {run.duplicateCount ? <Info label="Merged copies" value={`${run.duplicateCount + 1} equivalent sheet rows`} /> : null}
         <Info label="Test type" value={titleCase(run.testType || "unknown")} />
-        {!possible && <Info label="Test lasted" value={testDurationLabel(run)} />}
+        <Info label="Test lasted" value={testDurationLabel(run)} />
         {!run.notificationOnly && <Info label="Extension" value={run.connectorCovered ? `Watching${run.connectorActorName ? ` by ${run.connectorActorName}` : ""}` : "Not watching"} />}
       </div>
-      {!possible && (run.unregistered || run.signalResolution?.suggestions?.length) ? (
+      {run.unregistered || run.signalResolution?.suggestions?.length ? (
         <section className="drawer-section">
           <h3>Sheet Match</h3>
-          {!possible && <p className="muted">{run.signalResolution?.reason || "No matching A/B sheet row found."}</p>}
+          <p className="muted">{run.signalResolution?.reason || "No matching A/B sheet row found."}</p>
           {run.signalResolution?.suggestions?.length ? (
             <div className="match-suggestion-list">
               {run.signalResolution.suggestions.map((suggestion) => (
@@ -2743,7 +2749,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
           ) : null}
         </section>
       ) : null}
-      {!possible && <><section className="drawer-section">
+      <section className="drawer-section">
         <h3>Options</h3>
         {run.testType === "thumbnail" && Object.keys(run.thumbnailPreviews || {}).length ? (
           ["A","B","C"].filter(key => run.thumbnailPreviews[key]).map(key => (
@@ -2779,8 +2785,7 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
           <img className="current-thumb" src={run.currentYoutubeThumbnailUrl} alt="Current YouTube thumbnail" />
         ) : null}
       </section>
-      </>}
-      {!possible && run.troubles?.length ? (
+      {run.troubles?.length ? (
         <section className="drawer-section">
           <h3>Source Issues</h3>
           {run.troubles.map((trouble) => (
@@ -2790,20 +2795,12 @@ function DetailDrawer({ run, onClose, opened, onStudioOpen, onAcceptMatch, onRes
           ))}
         </section>
       ) : null}
-    </aside>
+    </>
   );
 }
 
 function DoneModal({ run, initialAction = "", onClose, onDone }) {
-  const [action, setAction] = useState(
-    initialAction ||
-      (
-        run.result === "winner" &&
-        run.explicitWinnerVariant?.match(/^[ABC]$/)
-          ? run.explicitWinnerVariant
-          : ""
-      )
-  );
+  const [action, setAction] = useState(initialAction);
   const needsRetestConfirmation = requiresRetestConfirmation(run);
   const [retestConfirmed, setRetestConfirmed] = useState(!needsRetestConfirmation);
   const [busy, setBusy] = useState(false);
@@ -2836,20 +2833,9 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
         <button className="icon-button modal-close" disabled={busy} onClick={onClose} title="Close modal">
           <X size={18} />
         </button>
-        <p className="eyebrow">Studio handled</p>
+        <p className="eyebrow">Record outcome</p>
         <h2>{run.videoTitle || run.videoId}</h2>
-        <div className="action-grid">
-          {ACTIONS.map((item) => (
-            <button
-              className={action === item.value ? "active" : ""}
-              key={item.value}
-              onClick={() => setAction(item.value)}
-            >
-              <span>{item.label}</span>
-              {item.description ? <em>{item.description}</em> : null}
-            </button>
-          ))}
-        </div>
+        <OutcomePicker value={action} onChange={setAction} disabled={busy} run={run} variants={reviewVariants(run)}/>
         {needsRetestConfirmation ? (
           <label className="check-row">
             <input
@@ -2861,7 +2847,7 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
           </label>
         ) : null}
         {error ? <p className="form-error">{error}</p> : null}
-        <button className="primary-button wide" onClick={submit} disabled={busy}>
+        <button className="primary-button wide" onClick={submit} disabled={busy || !action || !retestConfirmed}>
           {busy ? "Saving" : "Save outcome"}
         </button>
       </div>

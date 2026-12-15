@@ -3,6 +3,7 @@ import "./detector.css";
 import "./review-session.css";
 import "./history-workspace.css";
 import "./workspace.css";
+import "./outcomes.css";
 
 export const metadata = {
   title: "YouTube A/B Tests",
