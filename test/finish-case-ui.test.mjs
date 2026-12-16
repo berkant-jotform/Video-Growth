@@ -223,5 +223,5 @@ test("inspection links reject untrusted targets and never override direct video 
   assert.equal(studioDestination({ ...possible, uncertainVideo: true }), channel);
   assert.equal(studioDestination({ ...possible, verificationVideoId: "../bad/path" }), channel);
   assert.equal(studioDestination({ ...possible, youtubeChannelId: "" }), "https://studio.youtube.com/");
-  assert.equal(studioDestination({ ...possible, queueStatus: "confirmed_finished" }), channel);
+  assert.equal(studioDestination({ ...possible, queueStatus: "confirmed_finished" }), "https://studio.youtube.com/video/XgdUcA-kzrc/edit");
 });

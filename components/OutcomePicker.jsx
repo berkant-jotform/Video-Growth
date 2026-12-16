@@ -57,7 +57,7 @@ export default function OutcomePicker({ value, onChange, disabled, run, variants
           return <button type="button" className={"op-choice option-" + id.toLowerCase()} key={id}
             disabled={disabled} aria-pressed={selected} aria-label={text}
             autoFocus={autoFocus && selected} data-reported={id === reported}
-            onClick={() => onChange(id)}>
+            onClick={() => onChange(selected ? "" : id)}>
             {selected ? <Check size={16}/> : Icon ? <Icon size={16}/> : null}
             <span>{label}</span>
             {id === reported && <small title={source + " reported this result"}>{source}</small>}

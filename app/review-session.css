@@ -99,7 +99,9 @@ html[data-theme="dark"] .review-workspace.rs {
 }
 .rs .rs-tools { gap: 6px; }
 .rs :is(.rs-tools, .rs-nav) button { width: 38px; padding: 0; }
-.rs .rs-toolbar { flex-wrap: wrap; gap: 12px; }
+.rs .rs-toolbar { flex-wrap: wrap; align-items:flex-end; gap: 12px; }
+.rs-filter { display:grid; min-width:0; gap:5px; }
+.rs-filter > :is(label, span) { color:var(--muted); font-size:12px; font-weight:650; }
 .rs-scope { position:relative; width:216px; min-width:0; }
 .rs-scope select { appearance:none; width:100%; padding-right:32px; }
 .rs-scope svg { position:absolute; top:50%; right:12px; transform:translateY(-50%); pointer-events:none; }
@@ -292,8 +294,10 @@ html[data-theme="dark"] .review-workspace.rs {
   .rs .rs-heading { gap: 12px; }
   .rs-progress { order: 3; width: 100%; }
   .rs-tools { margin-left: auto; }
-  .rs-scope { flex: 1; width: auto; }
-  .rs .rs-types { order: 3; width: 100%; }
+  .rs-filter { flex:1; }
+  .rs-scope { width:100%; }
+  .rs-type-filter { order:3; flex: 1 0 100%; }
+  .rs .rs-types { width: 100%; }
   .rs .rs-types button { flex: 1 auto; }
   .rs-comparison { grid-template-columns: 1fr; }
   .rs-video { display:grid; grid-template-columns:32% minmax(0,1fr); gap:10px 14px; border-right:none; border-bottom:1px solid var(--border); }

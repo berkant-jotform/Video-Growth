@@ -132,13 +132,13 @@ test("review session includes only actionable confirmed work", () => {
   assert.deepEqual(buildReviewQueue(runs).map((run) => run.testRunId), ["done"]);
 });
 
-test("review session prioritizes conflicts and thumbnails", () => {
+test("review session puts Jotform first, then prioritizes conflicts and thumbnails within the channel", () => {
   const runs = [
     { testRunId: "title", queueStatus: "confirmed_finished", channel: "Jotform", testType: "title" },
     { testRunId: "thumb", queueStatus: "confirmed_finished", channel: "Jotform", testType: "thumbnail" },
     { testRunId: "conflict", queueStatus: "action_conflict", channel: "AI Agents", testType: "title" }
   ];
-  assert.deepEqual(buildReviewQueue(runs).map((run) => run.testRunId), ["conflict", "thumb", "title"]);
+  assert.deepEqual(buildReviewQueue(runs).map((run) => run.testRunId), ["thumb", "title", "conflict"]);
 });
 
 test("review session respects filters and local skips", () => {

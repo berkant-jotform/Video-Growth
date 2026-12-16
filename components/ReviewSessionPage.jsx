@@ -1,6 +1,7 @@
 "use client";
 
-import { studioDestination } from "@/lib/studio-url.mjs";
+import { studioCandidateVideoId, studioDestination } from "@/lib/studio-url.mjs";
+import { compareChannels } from "@/lib/channels.mjs";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, ExternalLink, Image as ImageIcon, ListChecks, RefreshCw, RotateCcw, SkipForward, Type, Undo2 } from "lucide-react";
@@ -20,6 +21,7 @@ import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
 const REVIEW_CHANNEL_KEY = "youtube-ab-review-channel";
 const REVIEW_TYPE_KEY = "youtube-ab-review-type";
+const TYPE_FILTER_LABELS = { all: "All types", title: "Title tests", thumbnail: "Thumbnail tests", unknown: "Unknown type" };
 
 export default function ReviewSessionPage({ session }) {
   const [runs, setRuns] = useState([]);
@@ -117,7 +119,7 @@ export default function ReviewSessionPage({ session }) {
       ...(channel === "all" ? [] : [channel]),
       ...buildReviewQueue(runs).map(reviewChannel),
       ...handledRuns.map(reviewChannel)
-    ])).sort(),
+    ])).sort(compareChannels),
     [runs, channel, handledRuns]
   );
   const { queue, deferred, handled, total } = useMemo(
@@ -128,6 +130,7 @@ export default function ReviewSessionPage({ session }) {
   const run = queue[safeIndex] || null;
   const possible = run?.queueStatus === "possible_finish";
   const destination = run && studioDestination(run);
+  const candidateEditor = run && Boolean(studioCandidateVideoId(run));
   const needsRetest = Boolean(!possible && run?.possibleRetest && !run.latestAction);
   const busy = Boolean(saving || loading);
   const locked = busy || !fresh;
@@ -336,22 +339,28 @@ export default function ReviewSessionPage({ session }) {
         </header>
 
         <div className="rs-toolbar">
-          <div className="rs-scope">
-            <select aria-label="Channel" value={channel} disabled={busy}
-              onChange={(event) => { setChannel(event.target.value); navigate(null); }}>
-              <option value="all">All channels</option>
-              {channels.map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
-            <ChevronDown size={15} aria-hidden="true"/>
+          <div className="rs-filter">
+            <label htmlFor="rs-channel-filter">Channel</label>
+            <div className="rs-scope">
+              <select id="rs-channel-filter" value={channel} disabled={busy}
+                onChange={(event) => { setChannel(event.target.value); navigate(null); }}>
+                <option value="all">All channels</option>
+                {channels.map((item) => <option key={item} value={item}>{item}</option>)}
+              </select>
+              <ChevronDown size={15} aria-hidden="true"/>
+            </div>
           </div>
-          <div className="rs-types" role="group" aria-label="Test type">
-            {TYPES.map((type) => (
-              <button key={type} type="button" disabled={busy} aria-pressed={testType === type}
-                onClick={() => { if (type !== testType) { setTestType(type); navigate(null); } }}>
-                {type === "title" ? <Type size={15}/> : type === "thumbnail" ? <ImageIcon size={15}/> : null}
-                {titleCase(type)}
-              </button>
-            ))}
+          <div className="rs-filter rs-type-filter">
+            <span id="rs-type-label">Test type</span>
+            <div className="rs-types" role="group" aria-labelledby="rs-type-label">
+              {TYPES.map((type) => (
+                <button key={type} type="button" disabled={busy} aria-pressed={testType === type}
+                  onClick={() => { if (type !== testType) { setTestType(type); navigate(null); } }}>
+                  {type === "title" ? <Type size={15}/> : type === "thumbnail" ? <ImageIcon size={15}/> : null}
+                  {TYPE_FILTER_LABELS[type]}
+                </button>
+              ))}
+            </div>
           </div>
           {run ? (
             <nav aria-label="Review queue" className="rs-nav">
@@ -386,10 +395,10 @@ export default function ReviewSessionPage({ session }) {
           <article className="rs-review" aria-labelledby="rs-title">
             <header className="rs-meta">
               <ReviewChannel run={run} key={reviewChannel(run)}/>
-              {!possible && <span className={"rs-kind rs-" + run.testType + "-test"}>
+              <span className={"rs-kind rs-" + run.testType + "-test"}>
                 {run.testType === "title" ? <Type size={15}/> : run.testType === "thumbnail" ? <ImageIcon size={15}/> : null}
                 {run.testType === "unknown" ? "Unknown test type" : `${titleCase(run.testType)} test`}
-              </span>}
+              </span>
               {!possible && (run.unregistered || run.sourceKind === "app_registry") && <span>Studio only</span>}
               <strong className={`rs-result ${possible || run.evidenceDisputed || conflict ? "rs-warning" :
                 verified ? run.result === "inconclusive" ? "rs-warning" : "rs-verified" : ""}`}>
@@ -404,8 +413,9 @@ export default function ReviewSessionPage({ session }) {
                 <VideoPreview run={run}/>
                 <h2 id="rs-title" aria-live="polite">{videoName(run)}</h2>
                 {!possible && <>
-                {run.uncertainVideo && <p className="rs-message rs-warning">
-                  Studio reported a finish, but the video ID is unverified. Check the exact title in the channel before saving a decision.
+                {(run.uncertainVideo || candidateEditor) && <p className="rs-message rs-warning">
+                  {candidateEditor ? "The editor link opens the likely video. Verify the test in Studio before saving."
+                    : "Studio reported a finish, but the video ID is unverified. Check the exact title in the channel before saving a decision."}
                 </p>}
                 <dl className="rs-timing">
                   {timing.map(([label, value]) => (
@@ -415,7 +425,8 @@ export default function ReviewSessionPage({ session }) {
                 <a className="rs-link" href={destination} target="_blank" rel="noreferrer"
                   onClick={() => setOpenedStudioRun(reviewKey(run))}>
                   <ExternalLink size={16} />{destination.includes("/channel/") ? "Open channel in Studio" :
-                    !destination.includes("/video/") ? "Studio home" : openedStudioRun === reviewKey(run) ? "Reopen Studio" : "Open Studio"}
+                    !destination.includes("/video/") ? "Studio home" : candidateEditor ? "Open candidate video in Studio" :
+                    openedStudioRun === reviewKey(run) ? "Reopen video in Studio" : "Open video in Studio"}
                 </a>
                 </>}
               </section>
@@ -428,7 +439,8 @@ export default function ReviewSessionPage({ session }) {
                     <AlertTriangle size={16} />
                     <span>{run.evidenceDisputed ? "Verify the conflicting results in Studio."
                       : `Saved: ${run.latestAction || "unknown"}. ${run.resultEvidence === "studio_explicit" ? "Studio" : "Sheet"}: ${recorded || "check result"}.`}</span>
-                    {conflict && recorded ? <button type="button" disabled={locked} onClick={() => setChoice(recorded)}>Use {recorded}</button> : null}
+                    {conflict && recorded ? <button type="button" aria-pressed={choice === recorded} disabled={locked}
+                      onClick={() => setChoice(current => current === recorded ? "" : recorded)}>Use {recorded}</button> : null}
                   </div>
                 ) : null}
                 <div className="rs-choices-title">
@@ -442,7 +454,7 @@ export default function ReviewSessionPage({ session }) {
                     const share = formatReviewShare(run.watchTimeShare?.[slot]);
                     return (
                       <button key={slot} type="button" className={`rs-variant option-${slot.toLowerCase()}`} disabled={locked}
-                        aria-pressed={choice === slot} onClick={() => setChoice(slot)}>
+                        aria-pressed={choice === slot} onClick={() => setChoice(current => current === slot ? "" : slot)}>
                         <b>{slot}</b>
                         {gallery && <VariantPreview key={preview} src={preview} slot={slot}/>}
                         <span>{run.options?.[slot] || (!gallery ? `Variant ${slot}` : "")}</span>
