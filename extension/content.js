@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.2.1";
+globalThis.__youtubeAbTestsConnectorVersion = "2.2.2";
 let suppressPagePush = false;
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
@@ -122,11 +122,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 schedulePageStatusScans();
 // Reports can open long after the editor settles. Only inspect visible report
 // dialogs after an interaction, never click through Studio or send page copy.
-let reportTimer;
+let reportReadGeneration = 0;
+const deliveredReports = new Set();
 function scheduleReportRead() {
   if (!/\/video\/[\w-]+\/edit/.test(location.href)) return;
-  window.clearTimeout(reportTimer);
-  reportTimer = window.setTimeout(() => autoSendStudioPageStatus(true), 900);
+  const generation = ++reportReadGeneration;
+  const url = location.href;
+  // Studio loads the report, variant images and dates asynchronously.
+  for (const delay of [450, 1600, 4200, 8500]) {
+    window.setTimeout(() => {
+      if (generation === reportReadGeneration && location.href === url) void autoSendStudioPageStatus(true);
+    }, delay);
+  }
 }
 document.addEventListener?.("click", scheduleReportRead, true);
 document.addEventListener?.("keydown", event => {
@@ -464,8 +471,13 @@ function schedulePageStatusScans() {
 
 async function autoSendStudioPageStatus(reportsOnly = false) {
   if (suppressPagePush || globalThis.__abTemporaryDocument) return;
-  const events = collectStudioPageStatusEvents(detectChannelName(), reportsOnly);
-  if (events.length) await chrome.runtime.sendMessage({ type: "studio-notifications", events }).catch(() => {});
+  const events = collectStudioPageStatusEvents(detectChannelName(), reportsOnly)
+    .filter(event => !event.reportDetail || !deliveredReports.has(event.notificationId));
+  if (!events.length) return;
+  const result = await chrome.runtime.sendMessage({ type: "studio-notifications", events }).catch(() => null);
+  if (result?.ok && !result.queued && !result.retryQueued) {
+    for (const event of events) if (event.reportDetail) deliveredReports.add(event.notificationId);
+  }
 }
 
 function studioAccessBlocked() {
@@ -505,20 +517,22 @@ function visibleTestReport(videoId) {
   const reports = new Map();
   for (const dialog of queryAllDeep('[role="dialog"],dialog,ytcp-dialog,ytcp-video-experiment-report,ytcp-test-and-compare-report')) {
     if (!isVisible(dialog) || dialog.closest('[aria-hidden=true],[aria-busy=true],[contenteditable=true]')) continue;
-    const text = collapseText(dialog.innerText || "");
-    const header = text.match(/^(title|thumbnail) only A\/B test report (Not enough (?:views|impressions|data|traffic) to (?:declare|determine) a winner|Performed similarly|Performed the same|No clear winner)\b/i);
+    const text = collapseLongText(dialog.innerText || "").slice(0, 8000);
+    const verdict = "(Not enough (?:views|impressions|data|traffic) to (?:declare|determine) a winner|Performed similarly|Performed the same|No clear winner)";
+    const header = text.match(new RegExp("^(?:(?:Close|Back) )?(?:(title|thumbnail) only A/B test report|A/B test report (title|thumbnail) only)\\s*[.:]?\\s*" + verdict + "\\b", "i"));
     if (!header || (text.match(/A\/B test report/gi) || []).length !== 1 ||
         (text.match(/test finished\. ran from /gi) || []).length !== 1 ||
         (text.match(/watch time share/gi) || []).length < 2) continue;
-    const ids = [...dialog.querySelectorAll("[video-id],[data-video-id],img[src]"), dialog].flatMap(node => [
+    const ids = [...queryAllDeep("[video-id],[data-video-id],img, a[href]", dialog), dialog].flatMap(node => [
       node.getAttribute("video-id"), node.getAttribute("data-video-id"),
-      node.getAttribute("src")?.match(/\/vi(?:_webp)?\/([\w-]{11})\//)?.[1]
+      ...[node.currentSrc, node.getAttribute("src"), node.getAttribute("href")].map(value =>
+        value?.match(/\/vi(?:_webp)?\/([\w-]{11})\//)?.[1])
     ]).filter(Boolean);
     if (!ids.length || ids.some(id => id !== videoId)) continue;
     const range = text.match(/test finished\. ran from ([^.]{6,75}?) to ([^.]{6,75}?)(?:\.|$)/i);
     if (!range) continue;
-    const type = header[1].toLowerCase();
-    const rawText = type + " test finished. Ran from " + range[1] + " to " + range[2] + ". " + header[2] + ".";
+    const type = (header[1] || header[2]).toLowerCase();
+    const rawText = type + " test finished. Ran from " + range[1] + " to " + range[2] + ". " + header[3] + ".";
     reports.set(rawText, { rawText, type, start: range[1], end: range[2] });
   }
   return reports.size === 1 ? [...reports.values()][0] : null;
@@ -530,7 +544,7 @@ function collectStudioPageStatusEvents(channel, reportsOnly = false) {
   if (!channelId || !videoId || !/^https:\/\/studio\.youtube\.com\/video\/[\w-]+\/edit(?:[/?#]|$)/.test(location.href)) return [];
   const report = visibleTestReport(videoId);
   if (report && !studioAccessBlocked()) {
-    return [{ source: "studio_page_status", structuredStatus: true, verifiedStatusElement: true, parserVersion: PARSER_VERSION,
+    return [{ source: "studio_page_status", reportDetail: true, structuredStatus: true, verifiedStatusElement: true, parserVersion: PARSER_VERSION,
       testType: report.type, explicitTestType: report.type, runStartText: report.start, runEndText: report.end,
       notificationId: "page:" + videoId + ":" + report.type + ":" + stableTextId(report.rawText),
       rawText: report.rawText, url: location.href, videoId, channel, channelId,

@@ -924,7 +924,8 @@ test("visible test reports retain the specific cause without sending titles, thu
     "Test finished. Ran from June 3, 2026 at 4:16 PM to June 17, 2026 at 4:28 PM.";
   const dialog = element(text);
   dialog.querySelectorAll = () => [element("", {src:"https://i9.ytimg.com/vi_webp/" + video + "/mqdefault.webp"})];
-  c.queryAllDeep = selector => selector.startsWith('[role="dialog"]') ? [dialog] : [];
+  c.queryAllDeep = (selector, root) => root === dialog ? dialog.querySelectorAll(selector) :
+    selector.startsWith('[role="dialog"]') ? [dialog] : [];
   const [page] = c.collectStudioPageStatusEvents("AI Agents", true);
   assert.equal(page.testType, "title");
   assert.equal(page.detectedOutcome, "inconclusive");
@@ -940,6 +941,13 @@ test("visible test reports retain the specific cause without sending titles, thu
     assert.equal(matchFinishEventToRun(event,[{...run,...alternate}]).run,null);
   }
   assert.equal(matchFinishEventToRun(event,[run,{...run,testRunId:"new",startDate:"2026-09-01"}]).run,run);
+  dialog.innerText = text.replace("Title only A/B Test report", "Close A/B Test report Title only") +
+    "";
+  assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,1);
+  const schedules = [];
+  c.window.setTimeout = (read, ms) => schedules.push({read,ms});
+  c.scheduleReportRead();
+  assert.deepEqual(schedules.map(x=>x.ms),[450,1600,4200,8500]);
   for (const copy of [text + text, text.replace("Title only", "Title and thumbnail"), text.replace("Test finished.", "Running")]) {
     dialog.innerText = copy;
     assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,0);
@@ -1078,7 +1086,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.2.1");
+  assert.equal(manifest.version, "2.2.2");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

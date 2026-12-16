@@ -1,4 +1,4 @@
-export const EXTENSION_VERSION = "2.2.1";
+export const EXTENSION_VERSION = "2.2.2";
 export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({

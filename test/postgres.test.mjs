@@ -59,8 +59,18 @@ test("report wins over a replayed views bell in both orders, including after rev
     await send(first ? report : bell);
     const queue = async () => (await repo.listQueue()).find(r=>r.testRunId===videoId);
     assert.equal((await queue())?.inconclusiveReason,first ? "insufficient_impressions" : "insufficient_views");
-    if (!first) await repo.completeTestRun({testRunId:videoId,actorName:"QA",action:"NO_CLEAR"});
-    await send(first ? bell : report);
+    if (first) {
+      await send(bell);
+    } else {
+      await repo.completeTestRun({testRunId:videoId,actorName:"QA",action:"NO_CLEAR"});
+      const repair = {...report,testType:"title",testId:videoId,actorName:"QA"};
+      await assert.rejects(repo.recordReviewedStudioReport({...repair,testId:"different-test"}));
+      const saved = await repo.recordReviewedStudioReport(repair);
+      assert.equal((await repo.recordReviewedStudioReport(repair)).eventId,saved.eventId);
+      const [audit] = await sql`SELECT payload->>'reportProvenance' AS provenance FROM finish_events WHERE event_id=${saved.eventId}`;
+      assert.equal(audit.provenance,"reviewer_supplied_transcription");
+      await send({...report,notificationId:"page:real-capture"});
+    }
     await send({...bell,notificationId:"native:retry:"+videoId});
     const [choice] = await sql`SELECT inconclusive_reason FROM logical_tests WHERE test_id=${videoId}`;
     assert.equal(choice.inconclusive_reason,"insufficient_impressions");
@@ -71,6 +81,7 @@ test("report wins over a replayed views bell in both orders, including after rev
     assert.equal(await queue(),undefined);
     const prior = (await repo.listHistory({})).find(r=>r.testRunId===videoId);
     assert.equal(prior.action.action,"NO_CLEAR");
+    assert.deepEqual(prior.watchTimeShare,{});
     assert.equal(prior.inconclusiveReason,"insufficient_impressions");
     await sql`DELETE FROM finish_events WHERE test_id=${videoId}`;
     await sql`DELETE FROM test_actions WHERE test_id=${videoId}`;
