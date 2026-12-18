@@ -1,4 +1,5 @@
 import { databaseConfigured } from "@/lib/db.js";
+import { DATABASE_QUOTA_MESSAGE, isDatabaseQuotaError } from "@/lib/database-availability.mjs";
 import { getConnectorStatus, lastScanRun, lastSuccessfulScanRun } from "@/lib/repository.js";
 import { getAppConfig } from "@/lib/config.js";
 import { readSession } from "@/lib/auth.js";
@@ -70,7 +71,7 @@ export async function GET() {
       };
       databaseOk = true;
     } catch (error) {
-      databaseError = error.message;
+      databaseError = isDatabaseQuotaError(error) ? DATABASE_QUOTA_MESSAGE : error.message;
     }
   }
   return json({

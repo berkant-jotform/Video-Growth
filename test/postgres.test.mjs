@@ -5,8 +5,12 @@ import { PGlite } from "@electric-sql/pglite";
 
 // Run repository SQL against isolated PostgreSQL, including Neon's lazy batch semantics.
 const db = new PGlite();
+let observedQueries;
 function query(statement, params = []) {
-  const execute = async client => (await client.query(statement, params)).rows;
+  const execute = async client => {
+    observedQueries?.push(statement);
+    return (await client.query(statement, params)).rows;
+  };
   execute.then = (ok, fail) => execute(db).then(ok, fail);
   return execute;
 }
@@ -283,7 +287,16 @@ test("Studio-only lifecycle, delivery, review, later sheet linking and aggregati
   const [first] = await ingest(event);
   const accepted = await queueStamp();
   assert.notEqual(accepted,before);
-  await ingest({...event, observedAt:"2026-12-04T08:00:00Z", notificationAge:"2 days ago"});
+  observedQueries = [];
+  let replay;
+  try {
+    [replay] = await ingest({...event, observedAt:"2026-12-04T08:00:00Z", notificationAge:"2 days ago"});
+    assert.equal(replay.processingStatus, "duplicate");
+    assert.equal(replay.eventId, first.eventId);
+    assert.equal(observedQueries.some(query => query.includes("decision.created_at AS reviewed_at")), false);
+  } finally {
+    observedQueries = undefined;
+  }
   assert.equal(await queueStamp(),accepted);
   const queue = await repo.listQueue();
   assert.equal(queue.length, 1);

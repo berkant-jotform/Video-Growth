@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { DetectorDialog } from "@/components/DetectorDialog.jsx";
 import { useQueueSync } from "@/components/useQueueSync.js";
+import { verificationRefreshAt } from "@/lib/review-session.mjs";
 import { Activity, CircleHelp, LayoutGrid, Rows3, Settings2 } from "lucide-react";
 import CheckActivity from "./CheckActivity.jsx";
 import FinishEvidence from "./FinishEvidence.jsx";
@@ -178,7 +179,7 @@ export default function DetectorPage({ session }) {
   const [undoAction, updateUndoAction] = useState(null);
   const scanBusy = scanning || checkOperation?.running;
   const sync = useQueueSync({
-    verifying: runs.some(run => run.queueStatus === "possible_finish" && run.verificationStatus === "pending"),
+    refreshAt: runs.reduce((time, run) => Math.min(time, verificationRefreshAt(run)), Infinity),
     blocked: loading || scanBusy || quickSaving || (selected && selected.queueStatus !== "possible_finish") || modalRun || missedTextModalOpen || undoAction,
     refresh
   });

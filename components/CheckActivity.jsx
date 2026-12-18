@@ -76,7 +76,7 @@ export default function CheckActivity({onClose,busy,runs=[]}) {
       if(document.hidden) return;
       reading=true;
       setLoading(true);
-      let delay=busy?5000:30000;
+      let delay=verifying?120000:busy?5000:30000;
       try{
         const res=await fetch(verifying?"/api/scan/audit":"/api/scan/activity",{cache:"no-store",signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])});
         const data=await res.json();

@@ -3,12 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 
 // Do not reorder a list under an active reviewer or interrupt a foreground read.
-export function useQueueSync({ blocked, refresh, verifying = false }) {
+export function useQueueSync({ blocked, refresh, refreshAt = Infinity }) {
   const stamp = useRef("");
   const latest = useRef(null);
   const [delayed, setDelayed] = useState(false);
   useEffect(() => {
-    latest.current = {blocked, refresh, verifying};
+    latest.current = {blocked, refresh, refreshAt};
   });
   useEffect(() => {
     const controller = new AbortController();
@@ -29,7 +29,7 @@ export function useQueueSync({ blocked, refresh, verifying = false }) {
         if (paused()) return;
         if (!response.ok || !data.ok || !data.stamp) throw new Error("No queue stamp");
         // A verification can time out without another database write.
-        if (data.stamp !== stamp.current || latest.current.verifying) {
+        if (data.stamp !== stamp.current || Date.now() >= latest.current.refreshAt) {
           const read = await latest.current.refresh({ notify:true, background:true });
           if (!read.ok && !read.cancelled) throw new Error("Refresh failed");
         }

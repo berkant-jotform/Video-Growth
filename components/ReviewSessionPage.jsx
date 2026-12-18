@@ -15,7 +15,7 @@ import OutcomePicker, { reportedOutcome } from "@/components/OutcomePicker.jsx";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, reviewChannel, reviewCursor,
   REVIEW_TYPES as TYPES, reviewType,
-  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants, reviewVideoPreview
+  retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants, reviewVideoPreview, verificationRefreshAt
 } from "@/lib/review-session.mjs";
 import { explicitOutcomeAction } from "@/lib/queue-status.mjs";
 
@@ -40,6 +40,7 @@ export default function ReviewSessionPage({ session }) {
   const [notice, setNotice] = useState("");
   const [fresh, setFresh] = useState(false);
   const requestId = useRef(0);
+  const queueVersion = useRef("");
   const reader = useRef(null);
   const pending = useRef(false);
   const caseRetry = useRef(null);
@@ -93,6 +94,7 @@ export default function ReviewSessionPage({ session }) {
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok || !Array.isArray(payload.runs)) throw new Error(payload.error || "Could not load review queue.");
       if (id !== requestId.current) return null;
+      queueVersion.current = payload.stamp || "";
       const updated = payload.runs.map((item) => ({ ...item, testType: reviewType(item),
         channelLogo: payload.channelLogos?.[reviewChannel(item)] }));
       const open = new Set(buildReviewQueue(updated).map(reviewKey));
@@ -145,10 +147,27 @@ export default function ReviewSessionPage({ session }) {
 
   useEffect(() => {
     if (locked || !possible || run.verificationStatus !== "pending") return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden && !pending.current) load(reviewKey(run));
+    const controller = new AbortController();
+    let checking = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || pending.current || checking || controller.signal.aborted) return;
+      checking = true;
+      try {
+        const response = await fetch("/api/queue/stamp", {
+          cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
+        });
+        const data = await response.json();
+        if (!controller.signal.aborted && !document.hidden && !pending.current && response.ok && data.stamp &&
+            (data.stamp !== queueVersion.current || Date.now() >= verificationRefreshAt(run))) {
+          await load(reviewKey(run));
+        }
+      } catch {
+        // Keep the current case visible; retry the inexpensive check next time.
+      } finally {
+        checking = false;
+      }
     }, 15000);
-    return () => window.clearInterval(timer);
+    return () => { controller.abort(); window.clearInterval(timer); };
   }, [locked, possible, run, channel, testType]);
 
   useEffect(() => {
