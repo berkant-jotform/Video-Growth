@@ -7,6 +7,7 @@ import { BarChart3, BellRing, BellOff, Bell, ChevronDown, History, ListChecks, L
 import { forgetInbox } from "@/lib/saved-inbox.mjs";
 
 const THEME_STORAGE_KEY = "youtube-ab-tests-theme";
+const REMINDED_KEY = "youtube-ab-tests-reminded";
 
 export default function AppShell({ session, active, children }) {
   const [theme, setTheme] = useState("dark");
@@ -26,6 +27,7 @@ export default function AppShell({ session, active, children }) {
   const [permission, setPermission] = useState("default");
   const [feedback, setFeedback] = useState("");
   const [leaving, setLeaving] = useState(false);
+  const [notLive, setNotLive] = useState(0);
   const current = manageNav.find(item => item.key === active);
   const AlertIcon = permission === "granted" ? BellRing : permission === "default" ? Bell : BellOff;
   const alertTitle = permission === "granted" ? "Notification settings" :
@@ -54,6 +56,17 @@ export default function AppShell({ session, active, children }) {
       document.removeEventListener("pointerdown", dismiss);
       document.removeEventListener("keydown", dismiss);
     };
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/not-live", { cache: "no-store", signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(payload => {
+        if (!payload?.actionIds) return;
+        setNotLive(payload.actionIds.length);
+        remindNotLive(payload.actionIds);
+      }).catch(() => {});
+    return () => controller.abort();
   }, []);
   useEffect(() => {
     if (!feedback) return;
@@ -100,15 +113,18 @@ export default function AppShell({ session, active, children }) {
         <nav className="nav-tabs primary-nav-tabs">
           {primaryNav.map((item) => {
             const Icon = item.icon;
+            const count = item.key === "history" ? notLive : 0;
             return (
               <Link
                 className={active === item.key ? "nav-tab active" : "nav-tab"}
-                href={item.href}
+                href={count ? "/history?live=no" : item.href}
                 aria-current={active === item.key ? "page" : undefined}
+                aria-label={count ? `${item.label}, ${count} not live` : undefined}
                 key={item.key}
               >
                 <Icon size={16} />
                 {item.label}
+                {count ? <span className="nav-count" title={`${count} chosen, not live on YouTube`}>{count}</span> : null}
               </Link>
             );
           })}
@@ -181,4 +197,17 @@ function manageDescription(key) {
   if (key === "extension") return "Studio detection";
   if (key === "notifications") return "Team alerts";
   return "Data sources and admin";
+}
+
+// One alert per decision and browser. The menu count keeps showing until the title is changed.
+function remindNotLive(actionIds) {
+  try {
+    const before = JSON.parse(window.localStorage.getItem(REMINDED_KEY) || "[]");
+    const fresh = actionIds.filter(id => !before.includes(id));
+    if (window.Notification?.permission !== "granted" || !fresh.length) return;
+    const message = new Notification(fresh.length === 1 ? "A chosen title is not live" : `${fresh.length} chosen titles are not live`,
+      { body: "YouTube still shows another option. Open History to see which.", tag: "not-live" });
+    message.onclick = () => { window.focus(); window.location.assign("/history?live=no"); message.close(); };
+    window.localStorage.setItem(REMINDED_KEY, JSON.stringify(actionIds));
+  } catch {}
 }

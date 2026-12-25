@@ -45,6 +45,14 @@ YouTube keeps option A when it declares no winner, so a B or C decision still ne
 
 Opening a finished test report in Studio also sends its watch-time shares to Review, matched to A/B/C by title. Shares already in the sheet always win. Reports that do not add up to 100% are ignored.
 
+The number beside History counts chosen titles that are not live. With browser notifications on, each one is also announced once.
+
+In Review, **Copy result for the sheet** copies the Studio finish date and the shares in the order of the sheet's columns and opens the first empty cell. Cells that already hold a value, and the Done column, are left alone. Row numbers come from the latest scan, so check the title before pasting.
+
+**Worth testing?** on Insights takes a video link and shows how often your 30 past tests on videos with the most similar daily views gave an answer. Detector marks running tests with a low chance. Daily views are the video's lifetime average, so treat it as a guide.
+
+Once a day the extension opens the Studio page of up to eight tests that are two to three weeks old and have no Studio signal, in a background tab, on channels you already have open. `DISABLE_TARGETED_CHECKS=1` turns this off.
+
 **Insights** shows, per channel, how many tests ended without an answer and how often B beats A, plus which title patterns do better inside the same test. Every rate has its sample size and likely range. With fewer than ten tests no conclusion is shown.
 
 ## Review outcomes

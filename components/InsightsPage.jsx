@@ -10,6 +10,7 @@ const FEW = `Fewer than ${MIN_TESTS} tests`;
 const NO_ANSWER = { above: "Mostly no answer", below: "Mostly an answer", unclear: "Could go either way", few: FEW };
 const CHALLENGER = { above: "B usually does better", below: "A usually does better", unclear: "Too close to call", few: FEW };
 const PATTERN = { above: "Did better", below: "Did worse", unclear: "No clear effect", few: FEW };
+const WORTH = { above: "Worth testing", below: "Low chance of an answer", unclear: "Could go either way", few: FEW };
 const percent = value => `${Math.round(value * 100)}%`;
 
 export default function InsightsPage({ session }) {
@@ -61,6 +62,7 @@ export default function InsightsPage({ session }) {
         {error ? <div className="error-banner" role="alert">{error}
           <button type="button" className="secondary-button compact-button" onClick={() => load()}><RefreshCw size={15} /> Retry</button>
         </div> : null}
+        <WorthTesting />
         {!tests && !error ? <div className="empty-state" role="status">Loading finished tests...</div> : null}
         {tests && !insights.total ? <div className="empty-state">No finished tests in this period.</div> : null}
         {insights.total ? <>
@@ -80,6 +82,41 @@ export default function InsightsPage({ session }) {
         </> : null}
       </main>
     </AppShell>
+  );
+}
+
+function WorthTesting() {
+  const [link, setLink] = useState("");
+  const [state, setState] = useState({});
+
+  async function check(event) {
+    event.preventDefault();
+    setState({ busy: true });
+    try {
+      const response = await fetch("/api/worth-testing?video=" + encodeURIComponent(link), { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "The check is unavailable.");
+      setState({ result: payload });
+    } catch (checkError) {
+      setState({ error: checkError.message });
+    }
+  }
+  const { busy, error, result } = state;
+  return (
+    <Section title="Worth testing?" note="Looks at your 30 past tests on videos with the most similar daily views, and how many gave an answer.">
+      <form className="insight-check" onSubmit={check}>
+        <input type="text" value={link} onChange={event => setLink(event.target.value)} aria-label="YouTube video link" placeholder="Paste a YouTube video link" required />
+        <button type="submit" className="primary-button" disabled={busy}>{busy ? "Checking..." : "Check"}</button>
+      </form>
+      <div role="status">
+        {error ? <p>{error}</p> : null}
+        {result ? <>
+          <p><strong>{result.title}</strong>: about {result.perDay.toLocaleString("en-US")} views a day since it was published.</p>
+          {result.rate ? <RateTable label="Similar past tests" rows={[{ name: "Gave an answer", rate: result.rate }]} words={WORTH} />
+            : <p>No past tests to compare with yet.</p>}
+        </> : null}
+      </div>
+    </Section>
   );
 }
 

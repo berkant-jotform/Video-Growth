@@ -1,7 +1,7 @@
 "use client";
 import useBrowserMonitoring from "./useBrowserMonitoring";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { reviewActionLabel } from "@/lib/review-outcomes.mjs";
 import OutcomePicker from "@/components/OutcomePicker.jsx";
 import { LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
@@ -1177,6 +1177,15 @@ export default function DetectorPage({ session }) {
     if (viewChannel !== "all" && !channels.includes(viewChannel)) setViewChannel("all");
   }, [channels, viewChannel]);
 
+  const [chances, setChances] = useState({});
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/worth-testing", { cache: "no-store", signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(payload => setChances(payload?.videos || {})).catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   const today = istanbulDay(clock);
   const activeTests = useMemo(() => scopedTests(runs), [runs]);
   const scopedRuns = useMemo(() => viewChannel === "all" && viewType === "all"
@@ -1242,6 +1251,7 @@ export default function DetectorPage({ session }) {
   const firstLoad = loading && !lastRead;
 
   return (
+    <Chances.Provider value={chances}>
     <AppShell session={session} active="detector">
       <main className="workspace detector-workspace">
         <section className="detector-command-center">
@@ -1322,7 +1332,7 @@ export default function DetectorPage({ session }) {
             <StudioPulse runs={activeTests} devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
               channels={coveredChannels} type={scanType} />
             {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
-            {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} uses less database transfer and reads watch-time shares from Studio reports. <a href="/extension">Update extension</a></div>}
+            {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} also checks the Studio page of tests that reached two weeks without a bell message. <a href="/extension">Update extension</a></div>}
             {failedScan && !scanBusy && <div className="sync-delay" role="alert">Latest refresh {lastScan?.status === "failed" ? "failed" : "stopped reporting"}. Earlier results may be stale. <button onClick={()=>setActivity(true)}>See what happened</button></div>}
             {checkOperation ? <UnifiedCheckStatus operation={checkOperation} recentPassiveStudioData={recentPassiveStudioData} /> : null}
           </div>
@@ -1625,6 +1635,7 @@ export default function DetectorPage({ session }) {
         </div>
       ) : null}
     </AppShell>
+    </Chances.Provider>
   );
 }
 
@@ -2512,9 +2523,12 @@ function ChannelGroup({
   );
 }
 
+const Chances = createContext({});
+
 function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving, opened, onStudioOpen }) {
   const day = ["watching", "uncovered"].includes(run.queueStatus) && !run.finishEventAt && !run.effectiveFinishDate
     ? testDay(run.startDate) : 0;
+  const chance = useContext(Chances)[run.videoId]?.rate;
   const result = cardResult(run);
   const channel = displayChannel(run);
   const quickActions = quickActionOptions(run);
@@ -2555,6 +2569,8 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
           {run.testType === "unknown" ? "Type unknown" : titleCase(run.testType) + " test"}
         </span>
         <span className={`result-pill ${result.tone}`}>{result.label}</span>
+        {day && chance?.verdict === "below" ? <span className="badge warning"
+          title={`Only ${chance.hits} of ${chance.total} past tests on videos with similar daily views gave an answer.`}>Low chance of an answer</span> : null}
       </div>
       <h4 className="card-video-title">{run.videoTitle || run.currentYoutubeTitle || run.videoId || "Untitled video"}</h4>
       <CardVisual run={run} result={result} />

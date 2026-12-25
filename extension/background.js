@@ -165,6 +165,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       await pollVideoVerification().catch(() => appendDiagnosticLog({
         category: "connector_jobs", severity: "warning", message: "Video verification pending; retrying on the next idle poll."
       }));
+      await checkDueTests().catch(() => {});
     }
     return;
   }
@@ -526,7 +527,7 @@ function runLocalScan(message) {
     type: message.type, scanId: message.scanId || crypto.randomUUID(),
     channelScope: normalizeChannels(message.channelScope), testTypeScope: message.testTypeScope || "all",
     targets: message.targets || [], onlyMissing: message.onlyMissing !== false,
-    openTabsOnly: message.openTabsOnly === true
+    openTabsOnly: message.openTabsOnly === true, due: message.due === true
   };
   localScanPromise = (async () => {
     await chrome.storage.local.set({ pendingLocalScan: command });
@@ -597,6 +598,21 @@ async function pollVideoVerification() {
   if (verificationPromise || busyCheckingStudio()) return;
   verificationPromise = verifyOneCase().finally(() => { verificationPromise = null; });
   return verificationPromise;
+}
+
+// The bell can miss a finish. Once a day, read the pages of tests that reached two weeks without one.
+async function checkDueTests() {
+  if (verificationPromise || busyCheckingStudio()) return;
+  const { lastDueCheckAt = 0 } = await chrome.storage.local.get(["lastDueCheckAt"]);
+  if (Date.now() - lastDueCheckAt < 20 * 60 * 60_000) return;
+  const settings = await getSettings();
+  if (!settings.connectorId || !settings.connectorToken) return;
+  const { watcherTabs } = await recentConnectorConfig(settings);
+  const open = await watchedVideoChannels(watcherTabs);
+  if (!open.length || busyCheckingStudio()) return;
+  await chrome.storage.local.set({ lastDueCheckAt: Date.now() });
+  return runLocalScan({ type: "deep-scan-active-videos", due: true,
+    channelScope: watcherTabs.filter(item => open.includes(watcherId(item))).map(item => item.label) });
 }
 
 function monitoringPrimary(preference, watcherTabs) {
@@ -1900,7 +1916,7 @@ async function recentConnectorConfig(settings) {
 }
 
 async function fetchConnectorConfig(settings, { tests = false } = {}) {
-  const response = await fetchWithTimeout(`${cleanAppUrl(settings.appUrl)}/api/connector/config${tests ? "" : "?tests=0"}`, {
+  const response = await fetchWithTimeout(`${cleanAppUrl(settings.appUrl)}/api/connector/config${tests === true ? "" : tests ? "?tests=" + tests : "?tests=0"}`, {
     headers: {
       "Authorization": `Bearer ${settings.connectorToken}`
     }
@@ -1954,7 +1970,7 @@ async function syncOwnedWatchersWithConfig(config = {}) {
 async function deepScanActiveVideos(options = {}) {
   const settings = await getSettings();
   requireConfigured(settings);
-  const config = await fetchConnectorConfig(settings, { tests: true });
+  const config = await fetchConnectorConfig(settings, { tests: options.due ? "due" : true });
   const activeTests = Array.isArray(config.activeTests) ? config.activeTests : [];
   const limit = Math.max(1, Math.min(DEEP_SCAN_LIMIT, Number(options.limit || DEEP_SCAN_LIMIT)));
   const watcherTabs = config.watcherTabs || [];

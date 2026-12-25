@@ -1,6 +1,6 @@
 import { requireConnector } from "@/lib/connector-auth.js";
 import { json, errorJson } from "@/lib/http.js";
-import { listConnectorActiveRuns, listKnownYouTubeChannels } from "@/lib/repository.js";
+import { listConnectorActiveRuns, listDueRuns, listKnownYouTubeChannels } from "@/lib/repository.js";
 import { revisionRead } from "@/lib/revision-read.mjs";
 import { LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
 import { resolveWatcherTabsFromRuns } from "@/lib/finish-events.mjs";
@@ -14,9 +14,11 @@ const readActiveRuns = revisionRead(listConnectorActiveRuns, { ttlMs: 60 * 60000
 export async function GET(request) {
   try {
     const config = await requireConnector(request);
-    const wantsTests = new URL(request.url).searchParams.get("tests") !== "0";
+    const tests = new URL(request.url).searchParams.get("tests");
+    const dueOff = process.env.DISABLE_TARGETED_CHECKS === "1";
     const [runs, knownChannels] = await Promise.all([
-      wantsTests ? readActiveRuns("active") : [],
+      tests === "0" || (tests === "due" && dueOff) ? [] :
+        readActiveRuns("active").then(active => tests === "due" ? listDueRuns(active) : active),
       listKnownYouTubeChannels()
     ]);
     const watcherTabs = resolveWatcherTabsFromRuns(config.connectorWatcherTabs, knownChannels);

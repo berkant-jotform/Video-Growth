@@ -8,6 +8,9 @@
 .insight-section { display: grid; gap: 8px; }
 .insight-section h2 { margin: 0; font-size: 18px; }
 
+.insight-check { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+.insight-check input { flex: 1 1 260px; max-width: 520px; min-height: 40px; }
+
 .insight-table { width: 100%; table-layout: fixed; margin-top: 6px; border-collapse: collapse; font-size: 14px; }
 .insight-table :is(th, td) { padding: 9px 12px; border-top: 1px solid var(--border); text-align: left; font-weight: 400; vertical-align: middle; }
 .insight-table thead th { border-top: 0; padding-block: 0 6px; color: var(--muted); font-size: 12px; }

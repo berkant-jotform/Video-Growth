@@ -333,5 +333,6 @@ html[data-theme="dark"] .review-workspace.rs {
 .rs-keys kbd { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--rs-soft); font: 600 11px ui-monospace, monospace; }
 @media (hover: none) { .rs-keys { display: none; } }
 .rs-video .rs-link ~ .rs-link { margin-top: 0; }
-.rs .rs-choices-title button { min-height: 30px; padding: 3px 9px; font-size: 12px; }
-.rs .rs-choices-title h3 { flex: 1; }
+.rs-sheet { display: grid; gap: 6px; }
+.rs-sheet button { justify-content: center; font-size: 13px; }
+.rs-sheet p { margin: 0; color: var(--muted); font-size: 13px; }

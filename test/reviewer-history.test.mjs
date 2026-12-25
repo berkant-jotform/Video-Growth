@@ -193,4 +193,10 @@ test("history compares each choice with the title of the latest scan and stops a
   assert.equal(await live("act-old"), null);
   assert.deepEqual(await live("act-new"), { state: "not_live", shows: "A" });
   assert.deepEqual(await live("act-same"), { state: "live" });
+  const { listNotLive } = await import("../lib/not-live.js");
+  assert.deepEqual(await listNotLive(), ["act-new"]);
+  await db.exec("UPDATE test_runs SET current_youtube_title='two' WHERE test_run_id='live-new'");
+  assert.deepEqual(await listNotLive(), []);
+  await db.exec("UPDATE test_runs SET current_youtube_title='One' WHERE test_run_id='live-new'; UPDATE test_actions SET undone_at=now() WHERE action_id='act-new'");
+  assert.deepEqual(await listNotLive(), []);
 });

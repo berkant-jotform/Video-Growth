@@ -3,7 +3,7 @@
 import { studioCandidateVideoId, studioDestination } from "@/lib/studio-url.mjs";
 import { compareChannels } from "@/lib/channels.mjs";
 import { readSavedInbox, saveInbox } from "@/lib/saved-inbox.mjs";
-import { sheetRowUrl } from "@/lib/sheet-url.mjs";
+import { sheetPastes, sheetRowUrl } from "@/lib/sheet-url.mjs";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, Copy, ExternalLink, Image as ImageIcon, ListChecks, RefreshCw, RotateCcw, SkipForward, Table2, Type, Undo2 } from "lucide-react";
@@ -41,6 +41,7 @@ export default function ReviewSessionPage({ session }) {
   const [openedStudioRun, setOpenedStudioRun] = useState("");
   const [retestRun, setRetestRun] = useState("");
   const [copied, setCopied] = useState("");
+  const [sheet, setSheet] = useState(null);
   const [notice, setNotice] = useState("");
   const [fresh, setFresh] = useState(false);
   const requestId = useRef(0);
@@ -49,6 +50,7 @@ export default function ReviewSessionPage({ session }) {
   const pending = useRef(false);
   const caseRetry = useRef(null);
   const studioLink = useRef(null);
+  const currentRun = useRef(null);
 
   useEffect(() => {
     let savedChannel = "";
@@ -153,6 +155,7 @@ export default function ReviewSessionPage({ session }) {
     setOpenedStudioRun("");
     setRetestRun("");
     setCopied("");
+    setSheet(null);
   }, [run?.testRunId, run?.caseId]);
 
   useEffect(() => {
@@ -314,6 +317,27 @@ export default function ReviewSessionPage({ session }) {
     navigator.clipboard.writeText(text).then(() => setCopied(name), () => setCopied(""));
   }
 
+  async function pasteIntoSheet({ cell, text }) {
+    await navigator.clipboard.writeText(text);
+    window.open(sheetRowUrl(run, cell), "_blank", "noopener");
+  }
+
+  async function copyResult() {
+    const target = run;
+    setSheet({ busy: true });
+    try {
+      const response = await fetch(`/api/tests/${encodeURIComponent(run.testRunId)}`, { cache: "no-store" });
+      const { test } = await response.json();
+      if (!response.ok) throw new Error();
+      const pastes = sheetPastes(test.emptyResultColumns, target, target.rowNumber);
+      if (reviewKey(target) !== reviewKey(currentRun.current)) return;
+      setSheet({ pastes });
+      if (pastes.length === 1) await pasteIntoSheet(pastes[0]);
+    } catch {
+      setSheet({ error: "Could not copy the result. Try again." });
+    }
+  }
+
   function skipCurrent() {
     if (!run || locked || pending.current) return;
     setSkipped((current) => [...current, reviewKey(run)]);
@@ -355,6 +379,7 @@ export default function ReviewSessionPage({ session }) {
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  currentRun.current = run;
   const conflict = run?.queueStatus === "action_conflict";
   const recorded = run && !run.evidenceDisputed ? explicitOutcomeAction(run) : "";
   const verified = run && !possible && !run.evidenceDisputed && !conflict &&
@@ -485,6 +510,15 @@ export default function ReviewSessionPage({ session }) {
                 {sheetRowUrl(run) ? <a className="rs-link" href={sheetRowUrl(run)} target="_blank" rel="noreferrer">
                   <Table2 size={16} />Open row {run.rowNumber} in the sheet
                 </a> : null}
+                {sheetRowUrl(run) && (run.reportFinishDate || hasShares) ? <div className="rs-sheet" role="status">
+                  <button type="button" disabled={sheet?.busy} onClick={copyResult}><Copy size={14} />Copy result for the sheet</button>
+                  {sheet?.pastes ? <p>{sheet.pastes.length === 1 ? `Copied. Check the title in row ${run.rowNumber}, then paste into ${sheet.pastes[0].cell}.` :
+                    sheet.pastes.length ? "Check the row’s title, then paste each part:" : "The sheet already has this result."}</p> : null}
+                  {sheet?.pastes?.length > 1 ? sheet.pastes.map(paste => <button type="button" key={paste.cell}
+                    onClick={() => pasteIntoSheet(paste).catch(() => setSheet({ error: "Could not copy the result. Try again." }))}>
+                    {paste.cell}: {paste.text.replaceAll("\t", "  ")}</button>) : null}
+                  {sheet?.error ? <p>{sheet.error}</p> : null}
+                </div> : null}
                 </>}
               </section>
 
@@ -504,9 +538,6 @@ export default function ReviewSessionPage({ session }) {
                   <h3>{verified && run.resultEvidence === "studio_explicit" &&
                     ["inconclusive", "performed_same"].includes(run.result) ? "Which variant will you use?" : "Record outcome"}</h3>
                   {hasShares ? <span>Watch time share{run.sharesFromStudio ? ", read from Studio" : ""}</span> : null}
-                  {run.sharesFromStudio ? <button type="button" title="Paste into the A share cell of the sheet"
-                    onClick={() => copy("shares", variants.map(slot => formatReviewShare(run.watchTimeShare[slot])).join("\t"))}>
-                    <Copy size={14} />{copied === "shares" ? "Copied" : "Copy shares"}</button> : null}
                 </div>
                 <div role="group" aria-label="Select variant" className={`rs-variants${gallery ? " rs-gallery" : ""}`}>
                   {variants.map((slot) => {

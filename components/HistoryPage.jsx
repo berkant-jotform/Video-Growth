@@ -88,6 +88,9 @@ export default function HistoryPage({ session }) {
   const filterOptions = useMemo(() => historyFilterOptions(items), [items]);
   const channels = filterOptions.channels;
   const actions = filterOptions.actions;
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("live") === "no") setOnlyNotLive(true);
+  }, []);
   const notLive = useMemo(() => items.filter((item) => item.live?.state === "not_live"), [items]);
   const filtered = useMemo(
     () => filterHistoryItems(onlyNotLive ? notLive : items, filters),

@@ -755,3 +755,22 @@ test("watch-time shares read from Studio's report reach review by title, even fo
   run = await review();
   assert.deepEqual([run.watchTimeShare, run.sharesFromStudio], [{ A: 0.41, B: 0.59 }, undefined]);
 });
+
+test("the sheet copy fills only result cells that were empty in the latest scan", async () => {
+  const payload = (headers, row) => JSON.stringify({ headers, row });
+  const headers = ["Video URL", "Title A", "Title B", "Test Start Date", "Test Finish Date", "A - Watch-Time Share", "B - Watch-Time Share", "Done"];
+  await sql`INSERT INTO test_runs(test_run_id,test_id,source_kind,spreadsheet_id,sheet_name,row_number,test_type,status,source_payload)
+    VALUES ('cells','shares','title','cells','S',9,'title','running',${payload(headers, ["u", "a", "b", "2026-12-01", "2026-12-14", "", ""])}::jsonb)`;
+  assert.deepEqual((await repo.getTestRun("cells")).emptyResultColumns, { A: 5, B: 6 });
+  await sql`UPDATE test_runs SET source_payload='{}' WHERE test_run_id='cells'`;
+  assert.deepEqual((await repo.getTestRun("cells")).emptyResultColumns, {});
+});
+
+test("only tests between two and three weeks old without a Studio signal are due", async () => {
+  const run = (testRunId, startDate, videoId = "v") => ({ testRunId, startDate, videoId });
+  await sql`INSERT INTO finish_events(event_id,event_hash,test_run_id,source,processing_status) VALUES
+    ('due-e','due-e','told','studio_page_status','matched'),('due-m','due-m','older','metadata','matched')`;
+  const due = await repo.listDueRuns([run("older", "2026-12-04"), run("newer", "2026-12-11"), run("told", "2026-12-10"),
+    run("young", "2026-12-12"), run("old", "2026-12-03"), run("undated", ""), run("no-video", "2026-12-10", "")], new Date("2026-12-25T09:00:00Z"));
+  assert.deepEqual(due.map(item => item.testRunId), ["newer", "older"]);
+});

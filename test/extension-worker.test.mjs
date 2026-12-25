@@ -271,6 +271,27 @@ test("idle polls reuse saved watcher settings; only a deep scan downloads the ac
   assert.deepEqual(reads().map(r => r.search), ["?tests=0", "?tests=0", ""]);
 });
 
+test("once a day, tests that reached two weeks are read, only on channels already open", async () => {
+  const clock = fixtureClock();
+  const w = worker({ clock, primaryId: id, tabs: [tab], config: { configRevision: "0123456789abcdef", activeTests: [
+    { videoId: "dueVideo001", channel: "Apps", youtubeChannelId: id, testType: "title" }] } });
+  const opened = [];
+  w.chrome.tabs.create = async ({ url: page }) => { opened.push(page); throw new Error("fixture stops here"); };
+  const dueReads = () => w.requests.filter(r => r.search === "?tests=due").length;
+  await w.checkDueTests();
+  assert.deepEqual(opened, ["https://studio.youtube.com/video/dueVideo001/edit"]);
+  await w.checkDueTests();
+  clock.time += 19 * 3600000;
+  await w.checkDueTests();
+  assert.equal(dueReads(), 1);
+  clock.time += 2 * 3600000;
+  await w.checkDueTests();
+  assert.equal(dueReads(), 2);
+  const closed = worker({ clock, primaryId: other, tabs: [] });
+  await closed.checkDueTests();
+  assert.equal(closed.requests.filter(r => r.search === "?tests=due").length, 0);
+});
+
 test("simultaneous flush, duplicate post, and new capture do not overwrite or double-send", async () => {
   let release;
   const barrier = new Promise(resolve => { release = resolve; });
@@ -1264,7 +1285,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.2.6");
+  assert.equal(manifest.version, "2.2.7");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

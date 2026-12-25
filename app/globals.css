@@ -7135,3 +7135,14 @@ select,
 @media (prefers-reduced-motion: reduce) {
   .fc-card *, .fc-controls *, .fc-possible { transition: none !important; animation: none !important; }
 }
+
+.nav-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--amber);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
