@@ -131,3 +131,15 @@ test("insights read each finished test once, without running tests, removed rows
     ["ins-2", "2026-06-15", "inconclusive", { A: 0.3, B: 0.7 }]
   ]);
 });
+
+test("each scan keeps one view count per video and day for recent tests", async () => {
+  const { recordDailyViews } = await import("../lib/daily-views.js");
+  const record = (videoId, youtubeViews, startDate = "2026-12-01") => ({ videoId, youtubeViews, startDate });
+  const day = text => new Date(text + "T06:00:00Z");
+  assert.equal(await recordDailyViews([record("one", 10), record("one", 10), record("old", 9, "2026-01-01"), record("unknown", NaN), record("", 3)], day("2026-12-25")), 1);
+  await recordDailyViews([record("one", 14)], day("2026-12-25"));
+  await recordDailyViews([record("one", 20)], day("2026-12-26"));
+  const rows = await sql`SELECT video_id, day::text AS day, views::int AS views FROM video_daily_views ORDER BY day`;
+  assert.deepEqual(rows.map(row => [row.video_id, row.day, row.views]), [["one", "2026-12-25", 14], ["one", "2026-12-26", 20]]);
+  assert.equal(await recordDailyViews([], day("2026-12-26")), 0);
+});

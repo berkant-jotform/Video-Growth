@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, BarChart3, CircleDashed, RefreshCw, TrendingDown, TrendingUp } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { buildInsights, guessPairs, MIN_TESTS } from "@/lib/insights.mjs";
+import { titlePrompt } from "@/lib/title-ideas.mjs";
 
 const PERIODS = [["0", "All time"], ["365", "Last 12 months"], ["180", "Last 6 months"]];
 const FEW = `Fewer than ${MIN_TESTS} tests`;
@@ -11,6 +12,7 @@ const NO_ANSWER = { above: "Mostly no answer", below: "Mostly an answer", unclea
 const CHALLENGER = { above: "B usually does better", below: "A usually does better", unclear: "Too close to call", few: FEW };
 const PATTERN = { above: "Did better", below: "Did worse", unclear: "No clear effect", few: FEW };
 const WORTH = { above: "Worth testing", below: "Low chance of an answer", unclear: "Could go either way", few: FEW };
+const lower = text => text[0].toLowerCase() + text.slice(1);
 const percent = value => `${Math.round(value * 100)}%`;
 
 export default function InsightsPage({ session }) {
@@ -114,9 +116,28 @@ function WorthTesting() {
           <p><strong>{result.title}</strong>: about {result.perDay.toLocaleString("en-US")} views a day since it was published.</p>
           {result.rate ? <RateTable label="Similar past tests" rows={[{ name: "Gave an answer", rate: result.rate }]} words={WORTH} />
             : <p>No past tests to compare with yet.</p>}
+          <TitleIdeas title={result.title} ideas={result.ideas} />
         </> : null}
       </div>
     </Section>
+  );
+}
+
+function TitleIdeas({ title, ideas }) {
+  const [copied, setCopied] = useState("");
+  const { similar, add, drop } = ideas;
+  return (
+    <div className="insight-ideas">
+      <h3>Ideas for title B</h3>
+      {similar.length ? <ul>{similar.map(item => <li key={item.id}><strong>{item.better}</strong> got {percent(item.share)} of the watch time against “{item.other}”</li>)}</ul>
+        : <p>No past title test shares a topic word with this one.</p>}
+      {add.map(item => <p key={item.label}>Try one that: {lower(item.label)}. It did better in {item.rate.hits} of {item.rate.total} tests.</p>)}
+      {drop.map(item => <p key={item.label}>Try one without this: {lower(item.label)}. It did better in only {item.rate.hits} of {item.rate.total} tests.</p>)}
+      {!add.length && !drop.length ? <p>No title pattern is proven yet for this one.</p> : null}
+      <button type="button" className="secondary-button compact-button" onClick={() => navigator.clipboard.writeText(titlePrompt(title, ideas))
+        .then(() => setCopied("Copied. Paste it into Claude or ChatGPT."), () => setCopied("Could not copy. Try again."))}>Copy a prompt for 5 titles</button>
+      <span role="status">{copied}</span>
+    </div>
   );
 }
 

@@ -51,6 +51,10 @@ In Review, **Copy result for the sheet** copies the Studio finish date and the s
 
 **Worth testing?** on Insights takes a video link and shows how often your 30 past tests on videos with the most similar daily views gave an answer. Detector marks running tests with a low chance. Daily views are the video's lifetime average, so treat it as a guide.
 
+**Ideas for title B** appears under that check: the five past title tests closest in topic with their watch-time shares, the title patterns that are proven in your tests, and a button that copies a prompt for five new titles. The app itself calls no AI service.
+
+**Daily views** are saved by every scan for videos whose test started in the last 90 days (`video_daily_views`). No screen shows them yet; they are collected so a title change can later be compared with the days before it.
+
 Once a day the extension opens the Studio page of up to eight tests that are two to three weeks old and have no Studio signal, in a background tab, on channels you already have open. `DISABLE_TARGETED_CHECKS=1` turns this off.
 
 **Insights** shows, per channel, how many tests ended without an answer and how often B beats A, plus which title patterns do better inside the same test. Every rate has its sample size and likely range. With fewer than ten tests no conclusion is shown.

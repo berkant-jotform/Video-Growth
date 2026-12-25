@@ -11,6 +11,11 @@
 .insight-check { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
 .insight-check input { flex: 1 1 260px; max-width: 520px; min-height: 40px; }
 
+.insight-ideas { display: grid; gap: 8px; justify-items: start; margin-top: 14px; font-size: 14px; }
+.insight-ideas h3 { margin: 0; font-size: 15px; }
+.insight-ideas ul { display: grid; gap: 5px; margin: 0; padding-left: 18px; line-height: 1.45; }
+.insight-ideas span { color: var(--muted); }
+
 .insight-table { width: 100%; table-layout: fixed; margin-top: 6px; border-collapse: collapse; font-size: 14px; }
 .insight-table :is(th, td) { padding: 9px 12px; border-top: 1px solid var(--border); text-align: left; font-weight: 400; vertical-align: middle; }
 .insight-table thead th { border-top: 0; padding-block: 0 6px; color: var(--muted); font-size: 12px; }
