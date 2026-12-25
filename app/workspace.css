@@ -239,3 +239,8 @@ body:has(.detector-dialog[open]) {overflow:hidden}
 @keyframes plot-in {from {transform:scaleY(.1)} to {transform:scaleY(1)}}
 @keyframes queue-wait {from {opacity:.4} to {opacity:1}}
 @keyframes sync-turn {to {transform:rotate(360deg)}}
+
+.date-pill.day-pill {
+  background: linear-gradient(to right, color-mix(in srgb, var(--blue) 24%, var(--surface)) calc(var(--day) * 100%), var(--surface) 0);
+  color: var(--text);
+}

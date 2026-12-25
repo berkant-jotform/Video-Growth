@@ -20,6 +20,29 @@ pending, even without changes. Connector retries loaded all candidates
 before checking for an existing receipt. Audit refreshes repeatedly
 transferred historical evidence.
 
+## The cause, found December 25
+
+Extension 2.2.0 (December 15) polls for a verification job every minute.
+Each poll also called `GET /api/connector/config`, which read every active
+test and every device record, whether or not a job was waiting. With 330
+active tests that is about 302 KB per minute for each connected browser:
+3.4 GB a month at nine hours a workday, or 9.2 GB when the computer never
+sleeps, against the 5 GB allowance. The December 18 changes did not touch
+this route, so the limit would have been reached again.
+
+The server now keeps the active test list for an hour, returns it only to
+a deep scan, and no longer sends device records. Extension 2.2.6 also
+reuses its saved settings for 30 minutes. The server change alone covers
+extensions that are not updated yet. The same replay now reads about 7 KB
+per idle minute: 0.08 GB a month per browser at nine hours a workday, 0.2
+GB when the computer never sleeps.
+
+An inbox with an unlinked signal now reads only the tests it could match
+(same video, or the same letters and digits in a title). A replay with
+1,430 finished and running tests went from about 1.6 MB to 0.4 MB.
+
+`test/database-transfer.test.mjs` fails when either read grows back.
+
 ## Keep the same data and features
 
 - Review checks a small revision token first and rebuilds only on a

@@ -328,3 +328,10 @@ html[data-theme="dark"] .review-workspace.rs {
   .rs *, .rs *::before, .rs *::after { transition: none !important; animation: none !important; }
   .rs button:active:not(:disabled) { transform: none; }
 }
+
+.rs-keys { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; color: var(--muted); font-size: 12px; }
+.rs-keys kbd { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--rs-soft); font: 600 11px ui-monospace, monospace; }
+@media (hover: none) { .rs-keys { display: none; } }
+.rs-video .rs-link ~ .rs-link { margin-top: 0; }
+.rs .rs-choices-title button { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+.rs .rs-choices-title h3 { flex: 1; }

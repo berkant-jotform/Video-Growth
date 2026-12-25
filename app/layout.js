@@ -4,6 +4,7 @@ import "./review-session.css";
 import "./history-workspace.css";
 import "./workspace.css";
 import "./outcomes.css";
+import "./insights.css";
 
 export const metadata = {
   title: "YouTube A/B Tests",

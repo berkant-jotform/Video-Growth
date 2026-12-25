@@ -27,6 +27,11 @@ const UNSCOPED_QUEUE_KEY = "unscopedConnectorEvents";
 const DEAD_EVENT_QUEUE_KEY = "deadConnectorEvents";
 const MAX_DEAD_EVENTS = 50;
 const OUTBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const OFFLINE_CONFIG_TTL_MS = 21 * 24 * 60 * 60 * 1000;
+const CONFIG_REUSE_MS = 30 * 60 * 1000;
+const MAX_OFFLINE_PENDING_EVENTS = 1000;
+const QUOTA_CODE = "database_quota_exceeded";
+const JOTFORM_STUDIO_ID = "UCh04CepWeaJT7wJUIgnmzJQ";
 const RECENT_EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const RUNTIME_CONFIG_STORAGE_KEY = "extensionRuntimeConfig";
 const OWNED_WATCHERS_KEY = "ownedStudioWatchers";
@@ -237,10 +242,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getSettings()
       .then((settings) => {
         requireConfigured(settings);
-        return fetchConnectorConfig(settings);
+        return scanConfig(settings);
       })
       .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
+      .catch((error) => sendResponse({ ok: false, error: error.message, code: error.code }));
     return true;
   }
   if (message?.type === "inject-app-bridge") {
@@ -401,7 +406,11 @@ async function pairExtension(payload = {}) {
   if (!response.ok || !result.ok || !result.device?.token) {
     throw new Error(result.error || "Browser pairing failed.");
   }
-  await chrome.storage.local.set({ connectorToken: result.device.token });
+  await chrome.storage.local.set({
+    connectorToken: result.device.token,
+    lastConnectorConfig: null, lastConnectorConfigAt: null, lastConnectorConfigOwner: null,
+    lastConnectorQuota: null
+  });
   await chrome.storage.sync.set({
     appUrl,
     actorName: payload.actorName || current.actorName || "Reviewer",
@@ -615,7 +624,7 @@ async function verifyOneCase() {
     pending = null;
   }
   if (!pending) {
-    const { watcherTabs } = await fetchConnectorConfig(settings);
+    const { watcherTabs } = await recentConnectorConfig(settings);
     const channelIds = await watchedVideoChannels(watcherTabs);
     if (!channelIds.length || busyCheckingStudio()) return;
     const { job } = await post({ action: "claim", connectorId, channelIds });
@@ -732,9 +741,51 @@ function openWatcherTabsGuarded(requestedTargets = [], options = {}) {
 }
 
 async function scanConfig(settings) {
-  return fetchConnectorConfig(settings).catch(async () => {
-    const { lastConnectorConfig } = await chrome.storage.local.get(["lastConnectorConfig"]);
-    return { ...lastConnectorConfig, staleConfig: true };
+  return fetchConnectorConfig(settings).catch(async error => {
+    const { lastConnectorConfig, lastConnectorConfigAt, lastConnectorConfigOwner, lastConnectorQuota,
+      lastHeartbeatResult, lastHeartbeatAt } = await chrome.storage.local.get([
+      "lastConnectorConfig", "lastConnectorConfigAt", "lastConnectorConfigOwner", "lastConnectorQuota",
+      "lastHeartbeatResult", "lastHeartbeatAt"
+    ]);
+    const age = Date.now() - Date.parse(lastConnectorConfigAt);
+    const appUrl = cleanAppUrl(settings.appUrl);
+    const matchesDevice = record => Boolean(settings.connectorId && record?.appUrl === appUrl &&
+      record.connectorId === settings.connectorId);
+    // Older versions lack the owner field. Accept that cache only for
+    // production, if its authenticated reply named this device.
+    const ownerMatches = Boolean(settings.connectorId) && (lastConnectorConfigOwner
+      ? matchesDevice(lastConnectorConfigOwner)
+      : appUrl === DEFAULT_SETTINGS.appUrl && Array.isArray(lastConnectorConfig?.connectorStatus) &&
+        lastConnectorConfig.connectorStatus.some(item => item?.connectorId === settings.connectorId));
+    const recentQuota = matchesDevice(lastConnectorQuota) && Date.now() >= lastConnectorQuota.at &&
+      Date.now() - lastConnectorQuota.at <= OFFLINE_CONFIG_TTL_MS;
+    // Upgrade from a version that saved quota errors only in heartbeat replies.
+    const heartbeatAge = Date.now() - Date.parse(lastHeartbeatAt);
+    const legacyQuota = lastConnectorQuota === undefined && appUrl === DEFAULT_SETTINGS.appUrl &&
+      Boolean(settings.connectorId) && lastHeartbeatResult?.type === QUOTA_CODE &&
+      heartbeatAge >= 0 && heartbeatAge <= 24 * 60 * 60 * 1000 &&
+      (!Number.isFinite(age) || heartbeatAge < age);
+    const quota = (error.status === 503 && error.code === QUOTA_CODE) ||
+      (error.transport === true && (recentQuota || legacyQuota));
+    if (error.transport && legacyQuota) await rememberQuota(settings, Date.parse(lastHeartbeatAt));
+    const trustedWatchers = ownerMatches && age >= 0 && age <= OFFLINE_CONFIG_TTL_MS &&
+      /^[a-f0-9]{16}$/.test(lastConnectorConfig?.configRevision || "") &&
+      Array.isArray(lastConnectorConfig?.watcherTabs) && lastConnectorConfig.watcherTabs.length > 0;
+    if (quota) {
+      if (trustedWatchers) return { ...lastConnectorConfig, ok: false, staleConfig: true,
+        offlineCapture: true, code: QUOTA_CODE };
+      // If an old cache cannot be bound to this device, only the explicitly
+      // selected Jotform primary is a known ID/label pair for this deployment.
+      if (settings.connectorId && appUrl === DEFAULT_SETTINGS.appUrl &&
+          await primaryChannel().catch(() => "") === JOTFORM_STUDIO_ID) {
+        return { ok: false, staleConfig: true, offlineCapture: true, code: QUOTA_CODE,
+          channels: ["Jotform"], watcherTabs: [{ label: "Jotform",
+            url: "https://studio.youtube.com/channel/" + JOTFORM_STUDIO_ID }] };
+      }
+    }
+    return { ...lastConnectorConfig, ok: false, staleConfig: true, offlineCapture: false,
+      code: quota ? QUOTA_CODE : error.status === 401 || error.status === 403 ? "connection_rejected" : error.code,
+      error: error.message };
   });
 }
 
@@ -785,34 +836,40 @@ async function requestStudioScrape(options = {}) {
   const settings = await getSettings();
   requireConfigured(settings);
   const remote = options.remoteConfig || await scanConfig(settings);
-  const runtimeConfig = await runtimeConfigForScan();
+  const localOnly = remote.offlineCapture && !options.remoteConfig && !options.connectorJob &&
+    !options.respectClosed && !options.channelScope?.length &&
+    (options.passive || (options.userInitiated && options.openTabsOnly));
+  if (localOnly) options = { ...options, openTabsOnly: true };
+  const runtimeConfig = localOnly ? normalizeRuntimeConfig(await cachedRuntimeConfig() || DEFAULT_RUNTIME_CONFIG) :
+    await runtimeConfigForScan();
   const watcherTabs = remote.watcherTabs || [];
-  const tabs = await collectScrapeTabs(runtimeConfig.openYoutubeFallback);
+  const tabs = await collectScrapeTabs(!localOnly && runtimeConfig.openYoutubeFallback, localOnly);
   const automatic = !options.respectClosed && !options.channelScope?.length;
   const preference = automatic || options.respectClosed ? await primaryChannel() : "";
   const primaryId = options.passive ? monitoringPrimary(preference, watcherTabs) : preference;
   const personal = currentMonitoring(primaryId, watcherTabs, tabs);
-  const channelScope = normalizeChannels(!automatic ? options.channelScope : options.passive && !primaryId ?
+  const channelScope = normalizeChannels(!automatic ? options.channelScope : (options.passive || localOnly) && !primaryId ?
     personal.openIds.map(id => watcherTabs.find(target => watcherId(target) === id)?.label) : primaryId ?
     [...(personal.missingPrimary ? [primaryId] : []), ...personal.channels] :
     remote.channels?.length ? remote.channels : watcherTabs.length ? watcherTabs.map(item => item.label) : settings.channels);
   const { verificationReceipt } = await chrome.storage.local.get(["verificationReceipt"]);
   const ended = verificationReceipt && verificationReceipt.appUrl === settings.appUrl &&
     Date.parse(verificationReceipt.endsAt) <= Date.now();
-  const scanOptions = { ...options, channelScope, runtimeConfig, watcherTabs, witnessCaptures: [],
-    collectWitness: !ended && !["title","thumbnail"].includes(options.testTypeScope) };
+  const scanOptions = { ...options, localOnly, channelScope, runtimeConfig, watcherTabs, witnessCaptures: [],
+    collectWitness: !localOnly && !ended && !["title","thumbnail"].includes(options.testTypeScope) };
   const scope = scanScopeSummary(scanOptions);
   const context = { scanId: options.scanId || crypto.randomUUID(), jobId: options.connectorJob?.jobId || "", scope, watcherTabs };
   let scopeError = personal.scopeError;
-  if ((primaryId || options.respectClosed) && remote.staleConfig) {
+  if ((primaryId || options.respectClosed) && remote.staleConfig && !localOnly) {
     scopeError = "Could not verify current watcher settings. Check again.";
   } else if (options.respectClosed && !scopeError && (!primaryId || channelScope[0] !== personal.channels[0] ||
       channelScope.length !== personal.channels.length || channelScope.some(label => !personal.channels.includes(label)))) {
     scopeError = "Monitored channels changed. Check again.";
   }
   // Never rebind a queued label to a replacement primary, or expand an empty Auto job.
-  const blocked = personal.missingPrimary || (options.respectClosed && scopeError) || (primaryId && remote.staleConfig);
-  const ids = blocked ? [] :
+  const blocked = personal.missingPrimary || (options.respectClosed && scopeError) ||
+    (primaryId && remote.staleConfig && !localOnly);
+  const ids = blocked ? [] : localOnly ? personal.openIds :
     primaryId ? personal.ids : [...new Set(channelScope.map(channel => expectedChannel(channel, watcherTabs)).filter(Boolean))];
   const results = [];
   let cancelled = false;
@@ -935,7 +992,7 @@ async function requestStudioScrape(options = {}) {
   if ((primaryId || options.passive) && automatic && !scopeError) {
     // A secondary channel closed during capture is not a failed obligation.
     // Preserve any evidence already collected and any actual delivery failures.
-    const current = currentMonitoring(primaryId, watcherTabs, await collectScrapeTabs(false));
+    const current = currentMonitoring(primaryId, watcherTabs, await collectScrapeTabs(false, localOnly));
     scopeError ||= current.scopeError;
     scope.channels = channelScope.filter(label => {
       const id = expectedChannel(label, watcherTabs);
@@ -950,13 +1007,26 @@ async function requestStudioScrape(options = {}) {
   cancelled ||= await connectorJobCancelled(options.connectorJob);
   const pending = await editQueue(queue => queue);
   const receipts = channelReceipts(results, { ...context, pending });
-  const status = scopeError && !cancelled ? "partial" : finalJobStatus(receipts, cancelled);
-  const diagnosis = status === "completed"
+  if (localOnly) {
+    for (const receipt of receipts) {
+      if (receipt.committed) {
+        Object.assign(receipt, { committed: false, status: "partial", error: "Read locally; dashboard unavailable." });
+      }
+    }
+  }
+  const localReads = receipts.filter(receipt => receipt.readVerified).length;
+  const status = (scopeError || localOnly) && !cancelled ? "partial" : finalJobStatus(receipts, cancelled);
+  const diagnosis = localOnly && !cancelled
+    ? { severity: "warn", code: "offline_capture", message: localReads
+      ? localReads + " of " + ids.length + " open Studio channels read locally. Delivery will retry."
+      : ids.length ? "Could not verify any open Studio bells. Queued signals are kept for retry."
+        : "No open Studio tab could be verified for your watched channels. Open your channel dashboard in Studio." }
+    : status === "completed"
     ? { severity: "ok", code: "verified", message: jobCompletionMessage(status, receipts) }
     : { severity: "warn", code: scopeError && !cancelled ? "scope" : status,
       message: scopeError && !cancelled ? scopeError : jobCompletionMessage(status, receipts) };
   await saveStudioScanResults(results, { ...scanOptions, ...context, receipts, status, diagnosis });
-  await sendHeartbeat({ lastStudioScan: await buildLastStudioScanPayload() }).catch(() => {});
+  if (!localOnly) await sendHeartbeat({ lastStudioScan: await buildLastStudioScanPayload() }).catch(() => {});
   return { ok: status === "completed", cancelled, status, tabs: results, diagnosis, scope, receipts,
     scanId: context.scanId, runtimeConfigVersion: runtimeConfig.version || "" };
 
@@ -1167,8 +1237,9 @@ async function captureTab(tab, expectedChannelId, options) {
       captureVerified: true, expectedChannelId, diagnostics: { channelId: observed, witness }
     });
     // The backend's scope filter takes labels even for requests addressed by ID.
-    const channelScope = options.channelScope.map(channel =>
-      options.watcherTabs.find(target => watcherId(target) === channel)?.label || channel);
+    const channelScope = options.channelScope
+      .filter(channel => !options.localOnly || expectedChannel(channel, options.watcherTabs) === expectedChannelId)
+      .map(channel => options.watcherTabs.find(target => watcherId(target) === channel)?.label || channel);
     const payload = await postEvents(verified, current.url, { ...options, channelScope });
     return { ...result, ...payload, previews: verified.slice(0, 3).map(event => ({
       title: event.videoTitle || "", videoId: event.videoId || "", text: event.rawText
@@ -1249,10 +1320,11 @@ function scanScopeSummary(options = {}) {
   return { channels, testType };
 }
 
-async function collectScrapeTabs(includeYoutube) {
+async function collectScrapeTabs(includeYoutube, exactStudioOnly = false) {
   await temporaryReady;
   const studioTabs = (await chrome.tabs.query({ url: "https://studio.youtube.com/*" }))
-    .filter(tab => tab.id !== temporaryTab?.tabId);
+    .filter(tab => tab.id !== temporaryTab?.tabId && (!exactStudioOnly || studioChannelId(tab.url) ||
+      /^https:\/\/studio\.youtube\.com\/video\/[\w-]+\/edit(?:[/?#]|$)/.test(tab.url || "")));
   if (includeYoutube) {
     // YouTube home is only useful if its account controls expose an exact ID.
     const fallback = await getNotificationWatcherTab();
@@ -1491,7 +1563,7 @@ async function postEvents(events, tabUrl, options = {}) {
       if (!item) {
         item = { id: crypto.randomUUID(), key, scope, event, tabUrl, attempts: 0,
           queuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + OUTBOX_TTL_MS).toISOString() };
-        if (queue.length >= MAX_PENDING_EVENTS) {
+        if (queue.length >= (options.localOnly ? MAX_OFFLINE_PENDING_EVENTS : MAX_PENDING_EVENTS)) {
           dead.push({ ...item, deadAt: item.queuedAt, deadReason: "outbox_capacity_exceeded" });
           submitted.push({ key, overflow: true });
           continue;
@@ -1502,7 +1574,15 @@ async function postEvents(events, tabUrl, options = {}) {
     }
     return submitted;
   });
-  const result = await deliveryLane(() => deliverPending(settings, submitted));
+  const result = options.localOnly ? {
+    ok: false, received: 0, matched: 0, unmatched: 0, ignored: 0,
+    duplicate: submitted.filter(item => item.duplicate).length,
+    deferred: submitted.filter(item => !item.duplicate).length,
+    queued: submitted.filter(item => item.id).length,
+    error: submitted.some(item => item.overflow)
+      ? "Offline buffer is full. Some signals moved to failed deliveries."
+      : "Database quota reached. Signals were saved locally for retry."
+  } : await deliveryLane(() => deliverPending(settings, submitted));
   await chrome.storage.local.set({
     lastEventPostAt: new Date().toISOString(), lastEventPostResult: result, lastEventPostOk: result.ok && !result.deferred
   });
@@ -1809,21 +1889,45 @@ async function reportMissedNotification() {
   return { ok: scan.ok !== false, scan, heartbeat };
 }
 
-async function fetchConnectorConfig(settings) {
-  const response = await fetchWithTimeout(`${cleanAppUrl(settings.appUrl)}/api/connector/config`, {
+// The idle poll runs every minute, so it reuses the settings saved by any call in the last half hour.
+async function recentConnectorConfig(settings) {
+  const { lastConnectorConfig: config, lastConnectorConfigAt, lastConnectorConfigOwner: owner } =
+    await chrome.storage.local.get(["lastConnectorConfig", "lastConnectorConfigAt", "lastConnectorConfigOwner"]);
+  const age = Date.now() - Date.parse(lastConnectorConfigAt);
+  return age >= 0 && age < CONFIG_REUSE_MS && Array.isArray(config?.watcherTabs) &&
+    owner?.appUrl === cleanAppUrl(settings.appUrl) && owner.connectorId === settings.connectorId
+    ? config : fetchConnectorConfig(settings);
+}
+
+async function fetchConnectorConfig(settings, { tests = false } = {}) {
+  const response = await fetchWithTimeout(`${cleanAppUrl(settings.appUrl)}/api/connector/config${tests ? "" : "?tests=0"}`, {
     headers: {
       "Authorization": `Bearer ${settings.connectorToken}`
     }
-  }, 15_000);
+  }, 15_000).catch(error => {
+    throw Object.assign(error, { transport: true });
+  });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.ok === false || !Array.isArray(payload.watcherTabs)) throw new Error(payload.error || `Connector config failed: ${response.status}`);
+  if (response.status === 503 && payload.type === QUOTA_CODE) await rememberQuota(settings);
+  if (response.status === 401 || response.status === 403) await chrome.storage.local.set({ lastConnectorQuota: null });
+  if (!response.ok || payload.ok === false || !Array.isArray(payload.watcherTabs)) {
+    throw Object.assign(new Error(payload.error || "Connector config failed: " + response.status),
+      { status: response.status, code: payload.type });
+  }
   await chrome.storage.local.set({
     lastConnectorConfigAt: new Date().toISOString(),
-    lastConnectorConfig: payload
+    lastConnectorConfigOwner: { appUrl: cleanAppUrl(settings.appUrl), connectorId: settings.connectorId },
+    lastConnectorConfig: payload, lastConnectorQuota: null
   });
   await syncOwnedWatchersWithConfig(payload).catch(() => {});
   await ensureScanAlarms(payload);
   return payload;
+}
+
+async function rememberQuota(settings, at = Date.now()) {
+  await chrome.storage.local.set({ lastConnectorQuota: {
+    appUrl: cleanAppUrl(settings.appUrl), connectorId: settings.connectorId, at
+  } });
 }
 
 async function syncOwnedWatchersWithConfig(config = {}) {
@@ -1850,7 +1954,7 @@ async function syncOwnedWatchersWithConfig(config = {}) {
 async function deepScanActiveVideos(options = {}) {
   const settings = await getSettings();
   requireConfigured(settings);
-  const config = await fetchConnectorConfig(settings);
+  const config = await fetchConnectorConfig(settings, { tests: true });
   const activeTests = Array.isArray(config.activeTests) ? config.activeTests : [];
   const limit = Math.max(1, Math.min(DEEP_SCAN_LIMIT, Number(options.limit || DEEP_SCAN_LIMIT)));
   const watcherTabs = config.watcherTabs || [];
@@ -1999,6 +2103,8 @@ async function sendHeartbeat(extraPayload = {}) {
     })
   }, 20_000);
   const responsePayload = await response.json().catch(() => ({}));
+  if (response.status === 503 && responsePayload.type === QUOTA_CODE) await rememberQuota(settings);
+  if (response.status === 401 || response.status === 403) await chrome.storage.local.set({ lastConnectorQuota: null });
   if (response.ok && responsePayload.connectorId && responsePayload.connectorId !== settings.connectorId) {
     await chrome.storage.sync.set({ connectorId: responsePayload.connectorId }).catch(() => {});
   }

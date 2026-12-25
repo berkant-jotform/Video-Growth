@@ -83,3 +83,15 @@ test("existing signed cookies and legacy issued-at expiry remain compatible", ()
     assert.equal(parseSessionToken(`${encoded}.${signature}`), null);
   });
 });
+
+test("turning on or changing the shared password ends older sessions", () => {
+  const settings = { SESSION_SECRET: "test-only-private-signing-key", NODE_ENV: "production" };
+  let before, first;
+  withEnv(settings, () => { before = createSessionToken({ actorName: "BG" }); });
+  withEnv({ ...settings, APP_SHARED_PASSWORD_HASH: hashPassword("one") }, () => {
+    assert.equal(parseSessionToken(before), null);
+    first = createSessionToken({ actorName: "BG" });
+    assert.equal(parseSessionToken(first).actorName, "BG");
+  });
+  withEnv({ ...settings, APP_SHARED_PASSWORD_HASH: hashPassword("two") }, () => assert.equal(parseSessionToken(first), null));
+});

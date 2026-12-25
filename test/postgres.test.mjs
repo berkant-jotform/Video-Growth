@@ -714,3 +714,44 @@ test("a page status must prove target, timing and type before a possible retest 
     assert.equal(check(change),null);
   }
 });
+
+test("a scan YouTube did not answer keeps the last known title and thumbnail", async () => {
+  const { parseSheetRecords } = await import("../lib/domain.mjs");
+  const scan = async (scanId, title, troubles = []) => {
+    const [record] = parseSheetRecords({ values: [["Video URL", "Title A", "Title B", "Start Date"],
+      ["https://youtu.be/quotaVideo1", "One", "Two", "2026-12-01"]], sourceKind: "title", spreadsheetId: "quota",
+      sheetName: "Quota", externalTabId: "7", today: "2026-12-05" });
+    await repo.upsertScannedRuns({ scanId, records: [{ ...record, troubles, currentYoutubeTitle: title,
+      currentYoutubeThumbnailUrl: title && "https://i.ytimg.com/" + title }] });
+    const [row] = await sql`SELECT current_youtube_title title, current_youtube_thumbnail_url image, last_seen_scan_id scan
+      FROM test_runs WHERE video_id='quotaVideo1'`;
+    return row;
+  };
+  await scan("answered", "One");
+  assert.deepEqual(await scan("quota", "", [{ code: "youtube_check_failed" }]),
+    { title: "One", image: "https://i.ytimg.com/One", scan: "quota" });
+  assert.equal((await scan("deleted", "", [{ code: "youtube_video_unavailable" }])).title, "");
+});
+
+test("watch-time shares read from Studio's report reach review by title, even for a report stored earlier", async () => {
+  const { listInbox } = await import("../lib/inbox.js");
+  const channelId = "UCshareReport0000000000A", videoId = "shareRepor1";
+  await sql`INSERT INTO logical_tests(test_id) VALUES ('shares')`;
+  await sql`INSERT INTO test_runs(test_run_id,test_id,video_id,source_kind,spreadsheet_id,sheet_name,row_number,test_type,
+    status,start_date,channel,youtube_channel_id,options) VALUES ('shares','shares',${videoId},'title','shares','S',2,'title',
+    'running','2026-06-03','Apps',${channelId},'{"A":"First title","B":"Second title"}')`;
+  const report = reportShares => repo.recordConnectorEvents({ events: [{ source: "studio_page_status", structuredStatus: true,
+    verifiedStatusElement: true, explicitTestType: "title", videoId, channelId, channel: "Apps", observedAt: "2026-06-18T00:00:00Z",
+    url: "https://studio.youtube.com/video/" + videoId + "/edit",
+    rawText: "title test finished. Ran from June 3, 2026 to June 17, 2026. No clear winner.", reportShares }] });
+  const review = async () => (await listInbox()).find(run => run.testRunId === "shares");
+  await report([{ title: "First title", share: 0.4 }, { title: "Second title", share: 5 }]);
+  assert.deepEqual((await review()).watchTimeShare, {});
+  await report([{ title: "Second title", share: 0.6 }, { title: "First title", share: 0.4 }]);
+  let run = await review();
+  assert.equal(run.queueStatus, "confirmed_finished");
+  assert.deepEqual([run.watchTimeShare, run.sharesFromStudio], [{ A: 0.4, B: 0.6 }, true]);
+  await sql`UPDATE test_runs SET watch_time_share='{"A":0.41,"B":0.59}' WHERE test_run_id='shares'`;
+  run = await review();
+  assert.deepEqual([run.watchTimeShare, run.sharesFromStudio], [{ A: 0.41, B: 0.59 }, undefined]);
+});

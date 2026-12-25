@@ -87,6 +87,9 @@ button:disabled { opacity: .56; cursor: default; }
 .section-title { justify-content: space-between; flex-wrap: wrap; }
 #coverage { border-top: 1px solid var(--line); padding: 14px 0 8px; }
 #watcherButtons { margin-top: 6px; }
+#queued:not([hidden]) { border-top: 1px solid var(--line); padding: 14px 0 8px; }
+#queuedList { max-height: 260px; overflow: auto; }
+#queuedList a { display: inline; color: var(--text); line-height: 1.4; }
 .channel { min-height: 53px; padding: 7px 0; gap: 8px; }
 .channel + .channel { border-top: 1px solid #29292e; }
 .channel small, .log small { display: block; font-size: 11px; margin-top: 2px; }

@@ -174,3 +174,23 @@ test("Studio same-slot corrections retain all versions including the explicit Un
   assert.equal(items.get(second.resolutionId).canCorrect, false);
   assert.deepEqual(await untouched(), before);
 });
+
+test("history compares each choice with the title of the latest scan and stops after a retest", async () => {
+  await db.exec(`
+    INSERT INTO scan_runs(scan_id,started_at,status) VALUES ('live-scan','2026-12-10','ok');
+    INSERT INTO logical_tests(test_id) VALUES ('live-old'),('live-new'),('live-same');
+    INSERT INTO test_runs(test_run_id,test_id,source_kind,spreadsheet_id,sheet_name,row_number,test_type,status,
+      video_id,start_date,options,current_youtube_title,last_seen_scan_id)
+    SELECT id,id,'title','sheet','Live',row_number() OVER (),'title','running',video,started::date,
+      '{"A":"One","B":"Two"}','One','live-scan'
+    FROM (VALUES ('live-old','liveVideo01','2026-10-01'),('live-new','liveVideo01','2026-11-01'),
+      ('live-same','liveVideo02','2026-11-01')) v(id,video,started);
+    INSERT INTO test_actions(action_id,test_run_id,test_id,action,actor_name,created_at) VALUES
+      ('act-old','live-old','live-old','B','Ann','2026-10-20'),('act-new','live-new','live-new','B','Ann','2026-12-01'),
+      ('act-same','live-same','live-same','A','Ann','2026-12-01');
+  `);
+  const live = async id => (await byId()).get(id).live;
+  assert.equal(await live("act-old"), null);
+  assert.deepEqual(await live("act-new"), { state: "not_live", shows: "A" });
+  assert.deepEqual(await live("act-same"), { state: "live" });
+});

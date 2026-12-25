@@ -58,6 +58,11 @@ async function check(save) {
   try {
     if (save) {
       const current = await chrome.storage.sync.get("connectorId");
+      if (url !== origin(saved.appUrl) || data.connectorToken !== saved.connectorToken) {
+        await chrome.storage.local.set({
+          lastConnectorConfig: null, lastConnectorConfigAt: null, lastConnectorConfigOwner: null, lastConnectorQuota: null
+        });
+      }
       await chrome.storage.sync.set({ appUrl: url, actorName: data.actorName, connectorId: current.connectorId || crypto.randomUUID() });
       await chrome.storage.local.set({ connectorToken: data.connectorToken });
       $("appUrl").value = url;

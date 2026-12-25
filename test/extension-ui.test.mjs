@@ -20,13 +20,21 @@ test("popup uses worker-resolved editor IDs and cannot turn partial or uncertain
   })), { watcherTabs, scope, scanId: "scan" });
   const lastScan = { scanId: "scan", status: "partial", receipts };
   const control = { ok: true, configured: true, lastScan, primaryId: ids[0], openIds: ids };
-  const element = () => ({ style: { setProperty() {} }, dataset: {}, append() {}, replaceChildren() {}, setAttribute() {} });
+  let unavailable = null;
+  let stored = {};
+  const calls = [];
+  const element = () => ({ style: { setProperty() {} }, dataset: {}, children: [], append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; }, setAttribute() {} });
   const nodes = {};
   const document = { getElementById: id => nodes[id] ??= element(), createElement: element, querySelectorAll: () => [] };
   const chrome = {
-    storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
-    runtime: { getManifest: () => ({}), sendMessage: async ({ type }) =>
-      type === "get-control-status" ? control : { ok: true, watcherTabs } }
+    storage: { local: { get: async () => stored }, onChanged: { addListener() {} } },
+    runtime: { getManifest: () => ({}), sendMessage: async (message) => {
+      calls.push(message);
+      if (message.type === "get-control-status") return control;
+      if (message.type === "scan-studio-tab") return lastScan;
+      return unavailable || { ok: true, watcherTabs };
+    } }
   };
   const popup = readFileSync(new URL("../extension/popup.js", import.meta.url), "utf8");
   const context = vm.createContext({ ...core, document, chrome });
@@ -46,6 +54,31 @@ test("popup uses worker-resolved editor IDs and cannot turn partial or uncertain
   await context.render();
   assert.equal(nodes.ratio.textContent, "1/1");
   assert.equal(nodes.healthTitle.textContent, "Monitoring verified");
+  unavailable = { ok: false, code: "database_quota_exceeded", offlineCapture: true };
+  lastScan.diagnosis = { code: "offline_capture", message: "1 of 1 open Studio channels read locally." };
+  lastScan.receipts = [{ ...receipts[0], committed: false, status: "partial", deferred: 3 }];
+  control.pending = { count: 3, unscopedCount: 1, deadCount: 2 };
+  assert.equal(nodes.queued.hidden, true);
+  stored = { pendingConnectorEvents: [{ key: "one", event: { channelId: "UC" + "a".repeat(22), channel: "Apps", videoId: "abcdefghijk",
+    videoTitle: "A finished test", testType: "title", detectedOutcome: "performed_same", rawText: "A/B test performed well for all" } }] };
+  await context.render();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(nodes.queued.hidden, false);
+  const [[title, note]] = nodes.queuedList.children.map(line => line.children[0].children);
+  assert.deepEqual([title.href, title.textContent, note.textContent],
+    ["https://studio.youtube.com/video/abcdefghijk/edit", "A finished test", "Apps · title · performed same"]);
+  assert.equal(nodes.healthTitle.textContent, "Dashboard quota reached");
+  assert.equal(nodes.primaryTitle.textContent, "Check open tabs");
+  assert.equal(context.receiptState(lastScan, lastScan.receipts[0]), "Read locally");
+  await nodes.smartStart.onclick();
+  assert.equal(calls.find(message => message.type === "scan-studio-tab").openTabsOnly, true);
+  assert.equal(nodes.summary.textContent, "3 awaiting delivery · 1 held without scope · 2 failed deliveries");
+  unavailable = { ok: false, error: "Failed to fetch" };
+  await context.render();
+  assert.equal(nodes.primaryTitle.textContent, "Retry status");
+  unavailable = { ok: false, code: "connection_rejected", error: "Expired token" };
+  await context.render();
+  assert.equal(nodes.primaryTitle.textContent, "Connection settings");
 });
 
 test("isolated popup and options workflows at Chrome sizes", { skip: !playwright && "Set PLAYWRIGHT_MODULE to the local Playwright package" }, async t => {

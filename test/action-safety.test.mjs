@@ -8,6 +8,7 @@ import { deriveQueueStatus } from "../lib/queue-status.mjs";
 import { parseStudioNotification } from "../lib/finish-events.mjs";
 import { buildReviewQueue, reviewResultLabel } from "../lib/review-session.mjs";
 import { filterHistoryItems } from "../lib/history-filters.mjs";
+import { liveCheck } from "../lib/option-titles.mjs";
 
 // Exercise the production decision functions without loading the app's Neon client.
 const source = await readFile(new URL("../lib/repository.js", import.meta.url), "utf8");
@@ -26,7 +27,7 @@ function repository(sql) {
   const body = source.slice(source.indexOf("export async function listHistory("),
     source.indexOf("export async function listConnectorActiveRuns(")).replaceAll("export ", "");
   const bindings = {
-    crypto, sameReviewDecision, deriveQueueStatus, parseStudioNotification, filterHistoryItems,
+    crypto, sameReviewDecision, deriveQueueStatus, parseStudioNotification, filterHistoryItems, liveCheck,
     ensureSchema: async () => {}, getSql: () => sql, toJson: JSON.stringify,
     fromJson: (item, fallback) => item ?? fallback,
     runRow: (row) => ({ testRunId: row.test_run_id, videoTitle: row.video_title,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildReviewQueue, formatReviewShare, initialReviewChannel, reviewCursor, reviewKey,
-  retainedReviewSkips, reviewSession, reviewTiming, reviewVariants, reviewOutcomeGuidance, reviewVideoPreview
+  needsManualSwap, retainedReviewSkips, reviewSession, reviewShortcut, reviewTiming, reviewVariants, reviewOutcomeGuidance, reviewVideoPreview
 } from "../lib/review-session.mjs";
 
 const pending = (testRunId, overrides = {}) => ({
@@ -148,4 +148,25 @@ test("review session respects filters and local skips", () => {
   ];
   assert.deepEqual(buildReviewQueue(runs, { channel: "Apps", testType: "thumbnail" }).map((run) => run.testRunId), ["two"]);
   assert.deepEqual(buildReviewQueue(runs, { skippedIds: ["one"] }).map((run) => run.testRunId), ["two"]);
+});
+
+test("a B or C choice warns until YouTube itself picked it or already shows it", () => {
+  const run = { testType: "title", result: "inconclusive", resultEvidence: "studio_explicit",
+    options: { A: "One", B: "Two" }, currentYoutubeTitle: "One" };
+  assert.equal(needsManualSwap(run, "B"), true);
+  assert.equal(needsManualSwap(run, "A"), false);
+  assert.equal(needsManualSwap(run, "NO_WINNER"), false);
+  assert.equal(needsManualSwap({ ...run, currentYoutubeTitle: "Two" }, "B"), false);
+  assert.equal(needsManualSwap({ ...run, youtubeAppliedVariant: "B" }, "B"), false);
+  assert.equal(needsManualSwap({ ...run, result: "winner", explicitWinnerVariant: "B" }, "B"), false);
+  assert.equal(needsManualSwap({ ...run, result: "winner", explicitWinnerVariant: "A" }, "B"), true);
+  assert.equal(needsManualSwap({ testType: "thumbnail" }, "C"), true);
+});
+
+test("review keys never fire while typing or together with a browser shortcut", () => {
+  const press = (key, changes) => reviewShortcut({ key, target: { closest: () => null }, ...changes });
+  assert.deepEqual(["b", "B", "s", "k", "ArrowLeft", "ArrowRight", "o", "u", "x", "Enter"].map(key => press(key)),
+    ["B", "B", "save", "skip", "previous", "next", "studio", "undo", "", ""]);
+  for (const changes of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { repeat: true },
+    { defaultPrevented: true }, { target: { closest: () => ({}) } }]) assert.equal(press("s", changes), "");
 });

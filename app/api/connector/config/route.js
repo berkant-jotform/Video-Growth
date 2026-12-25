@@ -1,21 +1,25 @@
 import { requireConnector } from "@/lib/connector-auth.js";
 import { json, errorJson } from "@/lib/http.js";
-import { listConnectorActiveRuns, getConnectorStatus, listKnownYouTubeChannels } from "@/lib/repository.js";
+import { listConnectorActiveRuns, listKnownYouTubeChannels } from "@/lib/repository.js";
+import { revisionRead } from "@/lib/revision-read.mjs";
 import { LATEST_EXTENSION_VERSION } from "@/lib/app-version.js";
 import { resolveWatcherTabsFromRuns } from "@/lib/finish-events.mjs";
 import crypto from "node:crypto";
 
 export const runtime = "nodejs";
 
+// Every idle browser on 2.2.0-2.2.5 calls this once a minute, but only a deep scan reads the test list.
+const readActiveRuns = revisionRead(listConnectorActiveRuns, { ttlMs: 60 * 60000 });
+
 export async function GET(request) {
   try {
     const config = await requireConnector(request);
-    const [runs, knownChannels, connectorStatus] = await Promise.all([
-      listConnectorActiveRuns(),
-      listKnownYouTubeChannels(),
-      getConnectorStatus()
+    const wantsTests = new URL(request.url).searchParams.get("tests") !== "0";
+    const [runs, knownChannels] = await Promise.all([
+      wantsTests ? readActiveRuns("active") : [],
+      listKnownYouTubeChannels()
     ]);
-    const watcherTabs = resolveWatcherTabsFromRuns(config.connectorWatcherTabs, [...runs, ...knownChannels]);
+    const watcherTabs = resolveWatcherTabsFromRuns(config.connectorWatcherTabs, knownChannels);
     const configRevision = crypto.createHash("sha256").update(JSON.stringify({
       channels: config.connectorChannels,
       watcherTabs,
@@ -56,7 +60,8 @@ export async function GET(request) {
           rowNumber: run.rowNumber
         }
       })),
-      connectorStatus
+      // Extensions only check that this reply names their own device.
+      connectorStatus: config.connectorDevice?.connectorId ? [{ connectorId: config.connectorDevice.connectorId }] : []
     });
   } catch (error) {
     return errorJson(error);

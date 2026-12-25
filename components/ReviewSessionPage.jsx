@@ -2,9 +2,11 @@
 
 import { studioCandidateVideoId, studioDestination } from "@/lib/studio-url.mjs";
 import { compareChannels } from "@/lib/channels.mjs";
+import { readSavedInbox, saveInbox } from "@/lib/saved-inbox.mjs";
+import { sheetRowUrl } from "@/lib/sheet-url.mjs";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, ExternalLink, Image as ImageIcon, ListChecks, RefreshCw, RotateCcw, SkipForward, Type, Undo2 } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, Copy, ExternalLink, Image as ImageIcon, ListChecks, RefreshCw, RotateCcw, SkipForward, Table2, Type, Undo2 } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import FinishEvidence from "@/components/FinishEvidence.jsx";
 import { CaseControls, CaseDecision, CaseFacts } from "@/components/FinishCase.jsx";
@@ -13,7 +15,8 @@ import { evidenceTiming } from "@/lib/finish-evidence.mjs";
 import { reviewActionLabel } from "@/lib/review-outcomes.mjs";
 import OutcomePicker, { reportedOutcome } from "@/components/OutcomePicker.jsx";
 import {
-  buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, reviewChannel, reviewCursor,
+  buildReviewQueue, formatReviewShare, initialReviewChannel, initialReviewType, needsManualSwap, reviewChannel, reviewCursor,
+  reviewShortcut,
   REVIEW_TYPES as TYPES, reviewType,
   retainedReviewSkips, reviewKey, reviewResultLabel, reviewSession, reviewVariants, reviewVideoPreview, verificationRefreshAt
 } from "@/lib/review-session.mjs";
@@ -37,6 +40,7 @@ export default function ReviewSessionPage({ session }) {
   const [undoAction, setUndoAction] = useState(null);
   const [openedStudioRun, setOpenedStudioRun] = useState("");
   const [retestRun, setRetestRun] = useState("");
+  const [copied, setCopied] = useState("");
   const [notice, setNotice] = useState("");
   const [fresh, setFresh] = useState(false);
   const requestId = useRef(0);
@@ -44,6 +48,7 @@ export default function ReviewSessionPage({ session }) {
   const reader = useRef(null);
   const pending = useRef(false);
   const caseRetry = useRef(null);
+  const studioLink = useRef(null);
 
   useEffect(() => {
     let savedChannel = "";
@@ -105,11 +110,15 @@ export default function ReviewSessionPage({ session }) {
       setHandledRuns((items) => restart ? [] : items.filter((item) => !open.has(reviewKey(item))));
       setRuns(updated);
       setFresh(true);
+      void saveInbox(payload);
       return updated;
     } catch (loadError) {
+      const saved = runs.length ? null : await readSavedInbox();
       if (id !== requestId.current) return null;
+      if (saved) setRuns(saved.runs.map(item => ({ ...item, testType: reviewType(item), channelLogo: saved.channelLogos?.[reviewChannel(item)] })));
       setFresh(false);
-      setError(loadError.name === "TimeoutError" ? "Review queue timed out." : loadError.message || "Could not load review queue.");
+      setError((loadError.name === "TimeoutError" ? "Review queue timed out." : loadError.message || "Could not load review queue.") +
+        (saved?.note || ""));
       return null;
     } finally {
       if (id === requestId.current) setLoading(false);
@@ -143,6 +152,7 @@ export default function ReviewSessionPage({ session }) {
   useEffect(() => {
     setOpenedStudioRun("");
     setRetestRun("");
+    setCopied("");
   }, [run?.testRunId, run?.caseId]);
 
   useEffect(() => {
@@ -300,6 +310,10 @@ export default function ReviewSessionPage({ session }) {
     setNotice("");
   }
 
+  function copy(name, text) {
+    navigator.clipboard.writeText(text).then(() => setCopied(name), () => setCopied(""));
+  }
+
   function skipCurrent() {
     if (!run || locked || pending.current) return;
     setSkipped((current) => [...current, reviewKey(run)]);
@@ -321,6 +335,26 @@ export default function ReviewSessionPage({ session }) {
     load("", true);
   }
 
+  // Keys go through the same guarded functions as the buttons.
+  useEffect(() => {
+    function onKey(event) {
+      const key = reviewShortcut(event);
+      if (key === "undo") return void undoComplete();
+      if (!key || !run) return;
+      if (key === "studio") return void studioLink.current?.click();
+      if (locked) return;
+      if (key === "previous" || key === "next") {
+        const item = key === "next" ? nextRun : queue[safeIndex - 1];
+        if (item) navigate(item);
+      } else if (key === "skip") skipCurrent();
+      else if (possible) return;
+      else if (key === "save") complete(choice);
+      else if (variants.includes(key)) setChoice(key);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const conflict = run?.queueStatus === "action_conflict";
   const recorded = run && !run.evidenceDisputed ? explicitOutcomeAction(run) : "";
   const verified = run && !possible && !run.evidenceDisputed && !conflict &&
@@ -328,6 +362,7 @@ export default function ReviewSessionPage({ session }) {
     ["winner", "performed_same", "inconclusive"].includes(run.result);
   const variants = run ? reviewVariants(run) : [];
   const gallery = variants.some(key => run.thumbnailPreviews?.[key]);
+  const hasShares = variants.some(slot => formatReviewShare(run.watchTimeShare?.[slot]));
   const reported = reportedOutcome(run);
   const timing = run && !possible ? evidenceTiming(run).filter(([name]) => name !== "Observed by detector") : [];
 
@@ -441,12 +476,15 @@ export default function ReviewSessionPage({ session }) {
                     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
                   ))}
                 </dl>
-                <a className="rs-link" href={destination} target="_blank" rel="noreferrer"
+                <a className="rs-link" ref={studioLink} href={destination} target="_blank" rel="noreferrer"
                   onClick={() => setOpenedStudioRun(reviewKey(run))}>
                   <ExternalLink size={16} />{destination.includes("/channel/") ? "Open channel in Studio" :
                     !destination.includes("/video/") ? "Studio home" : candidateEditor ? "Open candidate video in Studio" :
                     openedStudioRun === reviewKey(run) ? "Reopen video in Studio" : "Open video in Studio"}
                 </a>
+                {sheetRowUrl(run) ? <a className="rs-link" href={sheetRowUrl(run)} target="_blank" rel="noreferrer">
+                  <Table2 size={16} />Open row {run.rowNumber} in the sheet
+                </a> : null}
                 </>}
               </section>
 
@@ -465,7 +503,10 @@ export default function ReviewSessionPage({ session }) {
                 <div className="rs-choices-title">
                   <h3>{verified && run.resultEvidence === "studio_explicit" &&
                     ["inconclusive", "performed_same"].includes(run.result) ? "Which variant will you use?" : "Record outcome"}</h3>
-                  {variants.some((slot) => formatReviewShare(run.watchTimeShare?.[slot])) ? <span>Watch time share</span> : null}
+                  {hasShares ? <span>Watch time share{run.sharesFromStudio ? ", read from Studio" : ""}</span> : null}
+                  {run.sharesFromStudio ? <button type="button" title="Paste into the A share cell of the sheet"
+                    onClick={() => copy("shares", variants.map(slot => formatReviewShare(run.watchTimeShare[slot])).join("\t"))}>
+                    <Copy size={14} />{copied === "shares" ? "Copied" : "Copy shares"}</button> : null}
                 </div>
                 <div role="group" aria-label="Select variant" className={`rs-variants${gallery ? " rs-gallery" : ""}`}>
                   {variants.map((slot) => {
@@ -484,7 +525,20 @@ export default function ReviewSessionPage({ session }) {
                     );
                   })}
                 </div>
+                {run.reportShares && !hasShares ? <p className="op-guidance">
+                  Watch time share in Studio’s order: {run.reportShares.map(item =>
+                    [formatReviewShare(item.share), item.title && `“${item.title}”`].filter(Boolean).join(" ")).join(" · ")}
+                </p> : null}
                 <OutcomePicker run={run} value={choice} onChange={setChoice} disabled={locked}/>
+                {needsManualSwap(run, choice) ? (
+                  <div className="rs-message rs-warning" role="status">
+                    <AlertTriangle size={16} />
+                    <span>YouTube keeps A when it declares no winner. Set {choice} in Studio yourself. History checks {run.testType === "title" ? "that it went live" : "it next to the live thumbnail"}.</span>
+                    {run.testType === "title" && run.options?.[choice] ? <button type="button"
+                      onClick={() => copy(choice, run.options[choice])}>
+                      {copied === choice ? "Copied" : `Copy title ${choice}`}</button> : null}
+                  </div>
+                ) : null}
                 {needsRetest ? (
                   <label className="rs-retest">
                     <input type="checkbox" checked={retestRun === run.testRunId} disabled={locked}
@@ -498,6 +552,10 @@ export default function ReviewSessionPage({ session }) {
                     <Check size={17} />{saving && saving !== "UNDO" ? "Saving..." : conflict ? "Save correction" : "Save decision"}
                   </button>
                 </div>
+                <p className="rs-keys">
+                  {[[variants.join(" "), "choose"], ["S", "save"], ["K", "skip"], ["← →", "move"], ["O", "Studio"], ["U", "undo"]]
+                    .map(([key, label]) => <span key={label}><kbd>{key}</kbd> {label}</span>)}
+                </p>
                 </>}
               </section>
             </div>

@@ -18,6 +18,18 @@ const second = { ...event, notificationId: "native:two" };
 const persisted = { processingStatus: "matched", eventId: "saved" };
 const ok = (...results) => ({ ok: true, results });
 
+test("offline review exports distinct finish evidence without tokens or delivery metadata", async () => {
+  const item = { event: { ...event, connectorToken: "SECRET", sourceTabId: 4 }, reason: "PRIVATE", scope };
+  const original = structuredClone(item);
+  const result = await core.offlineReviewSnapshot([item, item, { event: { ...event, channelId: "" } }]);
+  assert.equal(result.format, "video-growth-offline-finishes-v1");
+  assert.equal(result.events.length, 1);
+  assert.match(result.events[0].id, /^[a-f0-9]{64}$/);
+  assert.equal(result.events[0].rawText, event.rawText);
+  assert.ok(!/SECRET|PRIVATE|sourceTabId|scope/.test(JSON.stringify(result)));
+  assert.deepEqual(item, original);
+});
+
 function storage(data) {
   return {
     get: async keys => structuredClone(Object.fromEntries(keys.filter(key => key in data).map(key => [key, data[key]]))),
@@ -27,13 +39,13 @@ function storage(data) {
 }
 
 // Evaluate the actual service worker with isolated Chrome storage and no network.
-function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, verify, session, config = {}, profile = {}, clock = Date, primaryId = "" } = {}) {
+function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jobs, verify, session, config = {}, profile = {}, clock = Date, primaryId = "", appUrl = "https://example.invalid" } = {}) {
   const requests = [];
   const noop = { addListener() {} };
   const runtime = { getURL: file => "chrome-extension://fixture/" + file, onStartup: noop, onInstalled: { addListener(fn) { runtime.install = fn; } },
     onMessage: { addListener(fn) { runtime.dispatch = fn; } } };
   const chrome = {
-    storage: { local: storage(local), session: session && storage(session), sync: storage({ appUrl: "https://example.invalid", connectorId: "device" }) },
+    storage: { local: storage(local), session: session && storage(session), sync: storage({ appUrl, connectorId: "device" }) },
     runtime, alarms: { onAlarm: { addListener(fn) { runtime.alarm = fn; } }, get: async () => null, create() {} },
     tabs: { onUpdated: noop, get: async tabId => tabs.find(tab => tab.id === tabId),
       query: async ({ url }) => String(url).startsWith("https://studio.") ? tabs : [],
@@ -48,9 +60,10 @@ function worker({ local = {}, send = () => ok(persisted), tabs = [], capture, jo
     nextRetryAt: attempts => core.nextRetryAt(attempts, clock.now()),
     fetch: async (target, init) => {
       if (target === "chrome-extension://fixture/monitoring.json") return {ok:true,json:async()=>({primaryId})};
-      const path = new URL(target).pathname;
+      const { pathname: path, search } = new URL(target);
       const body = JSON.parse(init.body || "{}");
-      requests.push({ path, body, headers: init.headers, method: init.method });
+      requests.push({ path, search, body, headers: init.headers, method: init.method });
+      if (path.endsWith("/config") && config.transportFailure) throw new TypeError("Failed to fetch");
       const payload = path.endsWith("/events") ? await send(body) :
         path.endsWith("/config") ? { ok: true, channels: ["Apps"], watcherTabs, ...config } :
         path.endsWith("/runtime-config") ? { ok: true, runtimeConfig: profile } :
@@ -240,6 +253,24 @@ test("repeated config reads and upgrade preserve alarm deadlines and repair a mi
   assert.equal(alarms.get(heartbeat).periodInMinutes, 30);
 });
 
+test("idle polls reuse saved watcher settings; only a deep scan downloads the active test list", async () => {
+  const clock = fixtureClock();
+  const config = { configRevision: "0123456789abcdef" };
+  const w = worker({ clock, config, primaryId: id, tabs: [tab] });
+  await w.fetchConnectorConfig(await w.getSettings());
+  const reads = () => w.requests.filter(r => r.path.endsWith("/connector/config"));
+  for (let minute = 0; minute < 29; minute++) {
+    clock.time += 60000;
+    await w.pollVideoVerification();
+  }
+  assert.equal(w.requests.filter(r => r.path.endsWith("/verify")).length, 29);
+  assert.equal(reads().length, 1);
+  clock.time += 60000;
+  await w.pollVideoVerification();
+  await w.deepScanActiveVideos();
+  assert.deepEqual(reads().map(r => r.search), ["?tests=0", "?tests=0", ""]);
+});
+
 test("simultaneous flush, duplicate post, and new capture do not overwrite or double-send", async () => {
   let release;
   const barrier = new Promise(resolve => { release = resolve; });
@@ -260,12 +291,147 @@ const captured = { ok: true, events: [event], diagnostics: { url, channelId: id,
 
 const heartbeat = { name: "youtube-ab-heartbeat" };
 const poll = { name: "youtube-ab-command-poll" };
+
+test("quota outage keeps capturing verified open channels via the alarm and replays after restart", async () => {
+  const clock = fixtureClock();
+  const local = {};
+  const config = { configRevision: "0123456789abcdef" };
+  const w = worker({ local, clock, config, primaryId: id, tabs: [tab], capture: () => captured });
+  w.chrome.tabs.create = async () => assert.fail("Offline scans must reuse existing tabs.");
+  await w.fetchConnectorConfig(await w.getSettings());
+  clock.time += 13 * day;
+  Object.assign(config, { httpError: 503, type: "database_quota_exceeded" });
+  w.requests.length = 0;
+  await w.chrome.runtime.alarm(heartbeat);
+  assert.equal(local.lastStudioScanResult.diagnosis.code, "offline_capture");
+  assert.equal(local.lastStudioScanResult.status, "partial");
+  assert.equal(local.lastStudioScanResult.receipts[0].readVerified, true);
+  assert.equal(local.lastStudioScanResult.receipts[0].committed, false);
+  assert.equal(local.verifiedBellTimes[id], undefined);
+  assert.equal(local.lastStudioScanResult.witnesses, undefined);
+  assert.equal(w.requests.filter(request => request.path.endsWith("/config")).length, 1);
+  assert.equal(w.requests.some(request => /\/(events|heartbeat|runtime-config)$/.test(request.path)), false);
+  assert.equal((await w.buildControlStatus()).pending.count, 1);
+  assert.deepEqual(local.pendingConnectorEvents[0].scope, { channels: ["Apps"], testType: "all" });
+  const repeat = await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true });
+  assert.equal(repeat.diagnosis.code, "offline_capture");
+  assert.equal((await w.pendingQueueState()).count, 1);
+
+  clock.time += 2 * day;
+  const restarted = worker({ local, clock, primaryId: id });
+  assert.equal((await restarted.flushPendingEvents()).accepted, 1);
+  assert.equal((await restarted.flushPendingEvents()).accepted, 0);
+  assert.equal((await restarted.pendingQueueState()).count, 0);
+  const submissions = restarted.requests.filter(request => request.path.endsWith("/events"));
+  assert.equal(submissions.length, 1);
+  assert.deepEqual(submissions[0].body.channelScope, ["Apps"]);
+  assert.equal(submissions[0].body.events[0].notificationId, event.notificationId);
+});
+
+test("2.2.2 cache works only for this production device; empty reads stay local", async () => {
+  const clock = fixtureClock();
+  const local = {
+    lastConnectorConfigAt: new clock().toISOString(),
+    lastConnectorConfig: { configRevision: "0123456789abcdef", watcherTabs, connectorStatus: [{ connectorId: "device" }] }
+  };
+  const config = { httpError: 503, type: "database_quota_exceeded" };
+  const w = worker({ appUrl: "https://video-growth.vercel.app", clock, local, config, primaryId: id,
+    tabs: [tab], capture: () => ({ ...captured, events: [], diagnostics: { ...captured.diagnostics, readMethod: "empty" } }) });
+  const scan = await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true });
+  assert.equal(scan.receipts[0].readVerified, true);
+  assert.equal(scan.receipts[0].committed, false);
+  assert.equal(local.verifiedBellTimes[id], undefined);
+  local.lastConnectorConfig.connectorStatus = [{ connectorId: "someone-else" }];
+  assert.equal((await w.scanConfig(await w.getSettings())).offlineCapture, false);
+});
+
+test("quota fallback rejects other failures, stale configuration, and a tab that reports the wrong channel", async () => {
+  const clock = fixtureClock();
+  let reads = 0;
+  const config = { configRevision: "0123456789abcdef" };
+  const w = worker({ clock, config, primaryId: id, tabs: [tab], capture: () => {
+    reads++;
+    return { ...captured, diagnostics: { ...captured.diagnostics, channelId: other } };
+  } });
+  await w.fetchConnectorConfig(await w.getSettings());
+  for (const [httpError, type] of [[401, "unauthorized"], [503, "database_unavailable"], [500, "database_quota_exceeded"]]) {
+    Object.assign(config, { httpError, type });
+    assert.notEqual((await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true })).diagnosis.code, "offline_capture");
+  }
+  assert.equal(reads, 0);
+  Object.assign(config, { httpError: 503, type: "database_quota_exceeded" });
+  const wrongChannel = await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true });
+  assert.equal(wrongChannel.tabs[0].identityConflict, true);
+  assert.equal(wrongChannel.receipts[0].readVerified, false);
+  assert.equal((await w.pendingQueueState()).count, 0);
+  clock.time += 22 * day;
+  assert.notEqual((await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true })).diagnosis.code, "offline_capture");
+  assert.equal(reads, 1);
+});
+
 const noJob = () => ({ ok: true, job: null });
 const verifyJob = { jobId: "video-job", caseId: "case", revision: 4, leaseToken: "lease",
   videoId: "abcdefghijk", channelId: id, expiresAt: "2099-01-01T00:00:00Z" };
 const editUrl = "https://studio.youtube.com/video/abcdefghijk/edit";
 const pageEvent = { ...event, source: "studio_page_status", structuredStatus: true, verifiedStatusElement: true,
   videoId: verifyJob.videoId, url: editUrl, rawText: "Test finished. Ran from March 11, 2026 to March 20, 2026." };
+
+test("a production quota survives a later transport failure and binds an open editor to the saved primary", async () => {
+  const jotformId = "UCh04CepWeaJT7wJUIgnmzJQ";
+  const clock = fixtureClock();
+  const local = {};
+  const dashboard = "https://video-growth.vercel.app";
+  const config = { httpError: 503, type: "database_quota_exceeded" };
+  const w = worker({ local, appUrl: dashboard, primaryId: jotformId, config, clock,
+    tabs: [{ id: 1, status: "complete", url: editUrl },
+      { id: 2, status: "complete", url: "https://studio.youtube.com/channel/" + other }] });
+  const captures = [];
+  w.chrome.tabs.sendMessage = async (tabId, message) => {
+    assert.equal(tabId, 1);
+    if (message.type === "studio-tab-status") return { channelId: jotformId, url: editUrl };
+    captures.push(tabId);
+    return { ...captured, events: [{ ...event, channelId: jotformId }],
+      diagnostics: { ...captured.diagnostics, url: editUrl, channelId: jotformId } };
+  };
+  const settings = await w.getSettings();
+  const initial = await w.scanConfig(settings);
+  assert.equal(initial.offlineCapture, true);
+  assert.equal(initial.watcherTabs[0].label, "Jotform");
+  assert.equal(local.lastConnectorQuota.appUrl, dashboard);
+  config.transportFailure = true;
+  const scan = await w.runLocalScan({ type: "scan-studio-tab", openTabsOnly: true });
+  assert.equal(scan.diagnosis.code, "offline_capture");
+  assert.match(scan.diagnosis.message, /^1 of 1 open Studio channels read locally/);
+  assert.deepEqual(captures, [1]);
+  assert.equal(scan.receipts[0].readVerified, true);
+  assert.equal(scan.receipts[0].committed, false);
+  assert.deepEqual(local.pendingConnectorEvents[0].scope, { channels: ["Jotform"], testType: "all" });
+  assert.ok(!w.requests.some(request => request.path.endsWith("/events")));
+
+  config.transportFailure = false;
+  Object.assign(config, { httpError: 401, type: "unauthorized" });
+  assert.equal((await w.scanConfig(settings)).code, "connection_rejected");
+  config.transportFailure = true;
+  assert.equal((await w.scanConfig(settings)).offlineCapture, false);
+});
+
+test("a saved production quota heartbeat supports the upgrade even when the first config request fails", async () => {
+  const clock = fixtureClock();
+  const config = { transportFailure: true };
+  const appUrl = "https://video-growth.vercel.app";
+  const local = { lastHeartbeatAt: new clock().toISOString(),
+    lastHeartbeatResult: { type: "database_quota_exceeded" } };
+  const w = worker({ clock, local, config, appUrl, primaryId: "UCh04CepWeaJT7wJUIgnmzJQ" });
+  assert.equal((await w.scanConfig(await w.getSettings())).offlineCapture, true);
+  const noMatchingPrimary = worker({ clock, local, config, appUrl, primaryId: other });
+  assert.equal((await noMatchingPrimary.scanConfig(await noMatchingPrimary.getSettings())).offlineCapture, false);
+  const different = worker({ clock, local, config, primaryId: "UCh04CepWeaJT7wJUIgnmzJQ" });
+  assert.equal((await different.scanConfig(await different.getSettings())).offlineCapture, false);
+  clock.time += 2 * day;
+  assert.equal((await w.scanConfig(await w.getSettings())).offlineCapture, true);
+  clock.time += 20 * day;
+  assert.equal((await w.scanConfig(await w.getSettings())).offlineCapture, false);
+});
 
 function verificationWorker({ job = verifyJob, local = {}, complete, read, tabs = [secondary], ...options } = {}) {
   const created = [], closed = [], activated = new Set(), updated = new Set();
@@ -952,6 +1118,18 @@ test("visible test reports retain the specific cause without sending titles, thu
     dialog.innerText = copy;
     assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,0);
   }
+  assert.equal(page.reportShares, undefined);
+  const shares = body => {
+    dialog.innerText = "Title only A/B Test report No clear winner " + body + " Test finished. Ran from June 3, 2026 to June 17, 2026.";
+    return c.collectStudioPageStatusEvents("AI Agents", true)[0].reportShares;
+  };
+  const expected = JSON.stringify([{ title: "First title", share: 0.412 }, { title: "Save 2 hours", share: 0.588 }]);
+  assert.equal(JSON.stringify(shares("First title Now visible to all viewers 41.2% Watch time share Save 2 hours 58,8 % Watch time share")), expected);
+  assert.equal(JSON.stringify(shares("First title Now visible to all viewers Watch time share 41.2% Save 2 hours Watch time share 58.8%")), expected);
+  for (const unsure of ["First 41% Watch time share Second — Watch time share", "First 41% Watch time share Second 40% Watch time share",
+    "Save 50% today 41% Watch time share Second 59% Watch time share", "First 41% Watch time share Second 59% Watch time share Learn more"]) {
+    assert.equal(shares(unsure), undefined, unsure);
+  }
   dialog.innerText = text;
   dialog.querySelectorAll = () => [element("", {"video-id":"other000001"})];
   assert.equal(c.collectStudioPageStatusEvents("AI Agents",true).length,0);
@@ -1086,7 +1264,7 @@ test("cancellation before first channel never reports complete or posts evidence
 
 test("worker, content and manifest ship the same version with no extra permissions", () => {
   const manifest = JSON.parse(source("manifest.json"));
-  assert.equal(manifest.version, "2.2.2");
+  assert.equal(manifest.version, "2.2.6");
   assert.equal(core.EXTENSION_VERSION, manifest.version);
   assert.equal(content().__youtubeAbTestsConnectorVersion, manifest.version);
   assert.deepEqual(manifest.permissions, ["alarms", "scripting", "storage", "tabs"]);

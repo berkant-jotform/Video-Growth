@@ -35,6 +35,8 @@ import { StudioPulse, ReviewMetrics } from "@/components/StudioPulse.jsx";
 import { channelProof, coverageReceipts } from "@/lib/channel-receipts.mjs";
 import AppShell from "@/components/AppShell.jsx";
 import { CHANNEL_PRIORITY, canonicalChannelName, compareChannels } from "@/lib/channels.mjs";
+import { TEST_DAYS, testDay } from "@/lib/date-only.mjs";
+import { readSavedInbox, saveInbox } from "@/lib/saved-inbox.mjs";
 import {
   finishSignalSourceName,
   hasFreshConnectorData,
@@ -450,6 +452,7 @@ export default function DetectorPage({ session }) {
       setLastRead(new Date());
       sync.published(queue.stamp);
       setRecentResolved(queue.recentResolved || { days: 30, total: 0, channels: {} });
+      void saveInbox(queue);
       setLastSuccessfulScan(queue.status.lastSuccessfulScan || null);
       if (!activeScanIdRef.current || (queue.status.lastScan?.scanId === activeScanIdRef.current &&
           queue.status.lastScan.status !== "running")) {
@@ -459,7 +462,13 @@ export default function DetectorPage({ session }) {
       if (notify) void notifyChanges(before, queue.runs);
     });
     if (!result.cancelled) {
-      if (!result.ok && !background) setError(result.error + " Displayed results may be stale.");
+      const saved = !result.ok && !displayedRuns.current ? await readSavedInbox() : null;
+      if (saved) {
+        setRuns(saved.runs);
+        setLogos(saved.channelLogos || {});
+        setLastRead(new Date(saved.savedAt));
+      }
+      if (!result.ok && !background) setError(result.error + (saved?.note || " Displayed results may be stale."));
       setLoading(false);
     }
     return result;
@@ -1251,7 +1260,7 @@ export default function DetectorPage({ session }) {
               <button type="button" className={"activity-open"+(attention?" attention":"")} onClick={()=>setActivity(true)} aria-haspopup="dialog">
                 <Activity size={16}/>Activity
               </button>
-              <div className="detector-view-toggle segmented" aria-label="Detector view">
+              <div className="detector-view-toggle segmented" role="group" aria-label="Detector view">
                 <button className={detectorView === "classic" ? "active" : ""} aria-pressed={detectorView === "classic"} onClick={() => setViewMode("classic")} type="button"><LayoutGrid size={15}/>Classic</button>
                 <button className={detectorView === "board" ? "active" : ""} aria-pressed={detectorView === "board"} onClick={() => setViewMode("board")} type="button"><Rows3 size={16}/>Channel Board</button>
               </div>
@@ -1261,7 +1270,7 @@ export default function DetectorPage({ session }) {
             <div className="scan-channel-control command-channel-control">
               <span className="filter-label">Scan channels</span>
               <div className="command-channel-row">
-                <div className="scan-channel-chips" aria-label="Scan channels">
+                <div className="scan-channel-chips" role="group" aria-label="Scan channels">
                   {monitoring?.primaryId && <button type="button" aria-pressed={autoScope} disabled={scanBusy}
                     title="Primary channel and open Studio tabs" className={autoScope ? "active" : ""}
                     onClick={() => setManualScope(false)}>Auto</button>}
@@ -1278,7 +1287,7 @@ export default function DetectorPage({ session }) {
                 {extraScanChannels.length ? (
                   <details className="more-scan-channels command-more-channels">
                     <summary>More <ChevronDown size={13}/>{scanChannels.some(c => extraScanChannels.includes(c)) ? " (" + scanChannels.filter(c => extraScanChannels.includes(c)).length + ")" : ""}</summary>
-                    <div className="scan-channel-chips compact" aria-label="More scan channels">
+                    <div className="scan-channel-chips compact" role="group" aria-label="More scan channels">
                       {extraScanChannels.map((item) => <button disabled={scanBusy} aria-pressed={scanChannels.includes(item)} key={item} type="button" className={scanChannels.includes(item) ? "active" : ""} style={scanChipStyle(item)} onClick={() => toggleScanChannel(item)}>{item}</button>)}
                     </div>
                   </details>
@@ -1287,7 +1296,7 @@ export default function DetectorPage({ session }) {
             </div>
             <div className="filter-control scan-type-control command-type-control">
               <span className="filter-label">Test type</span>
-              <div className="segmented" aria-label="Scan type">
+              <div className="segmented" role="group" aria-label="Scan type">
                 {["all", "title", "thumbnail"].map((item) => <button key={item} aria-pressed={scanType === item} disabled={scanBusy} className={scanType === item ? "active" : ""} onClick={() => setScanType(item)} type="button">{item === "all" ? "All" : titleCase(item)}</button>)}
               </div>
             </div>
@@ -1313,7 +1322,7 @@ export default function DetectorPage({ session }) {
             <StudioPulse runs={activeTests} devices={connectorStatus} loading={loading} watchers={connectorConfig?.watcherTabs || []}
               channels={coveredChannels} type={scanType} />
             {sync.delayed && <div className="sync-delay" role="status">Live queue updates delayed. <button disabled={loading} onClick={() => refresh()}>Reconnect</button></div>}
-            {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} adds automated bell verification. <a href="/extension">Update extension</a></div>}
+            {needsUpdate && <div className="sync-delay" role="status">Extension {LATEST_EXTENSION_VERSION} uses less database transfer and reads watch-time shares from Studio reports. <a href="/extension">Update extension</a></div>}
             {failedScan && !scanBusy && <div className="sync-delay" role="alert">Latest refresh {lastScan?.status === "failed" ? "failed" : "stopped reporting"}. Earlier results may be stale. <button onClick={()=>setActivity(true)}>See what happened</button></div>}
             {checkOperation ? <UnifiedCheckStatus operation={checkOperation} recentPassiveStudioData={recentPassiveStudioData} /> : null}
           </div>
@@ -1340,7 +1349,7 @@ export default function DetectorPage({ session }) {
           </label>
           <div className="filter-control test-type-control">
             <span className="filter-label">View type</span>
-            <div className="segmented" aria-label="View type">
+            <div className="segmented" role="group" aria-label="View type">
               {["all", "title", "thumbnail", "unknown"].map((item) => (
                 <button
                   aria-pressed={viewType === item}
@@ -1456,7 +1465,7 @@ export default function DetectorPage({ session }) {
         {activity && <CheckActivity runs={activeTests} busy={Boolean(scanBusy)} onClose={()=>setActivity(false)} />}
         {scanTools && <DetectorDialog panel label="Scan tools and diagnostics" onClose={() => setScanTools(false)}>
           <div className="scan-tools-sheet">
-            <header><h2>Scan tools</h2><button className="icon-button" title="Close scan tools" onClick={() => setScanTools(false)}><X size={18}/></button></header>
+            <header><h2>Scan tools</h2><button className="icon-button" aria-label="Close scan tools" title="Close scan tools" onClick={() => setScanTools(false)}><X size={18}/></button></header>
           <div className="detector-operations-content">
             <div className="advanced-scan-actions">
               <button className="secondary-button full-refresh-button" onClick={() => { setScanTools(false); checkForFinishedTests({ full: true }); }} disabled={scanBusy}>
@@ -1641,7 +1650,7 @@ function DetectorHealthIndicators({ lastSuccessfulScan, failedScan, connectorSta
 
   return (
     <div className="detector-health-block">
-      <div className="detector-health-indicators" aria-label="Detector health">
+      <div className="detector-health-indicators" role="group" aria-label="Detector health">
         <span className={`health-indicator ${scanTone}`} title={scanAt ? `Last successful scan: ${formatDateTime(scanAt)}` : "No successful scan recorded"}>
           <i />
           {scanLabel}
@@ -1752,7 +1761,7 @@ function ScanProgress({ scan, lastSuccessfulScan, progress, scanning, stopping =
         <strong>{active ? `${percent}%` : stopped ? "Stopped" : "OK"}</strong>
       </div>
       {active || stale || stopped ? (
-        <div className="scan-progress-track" aria-label="Scan progress">
+        <div className="scan-progress-track" role="progressbar" aria-label="Scan progress" aria-valuenow={Math.round(percent)}>
           <span style={{ width: `${percent}%` }} />
         </div>
       ) : null}
@@ -1877,7 +1886,7 @@ function ExtensionScanReceipt({ connectorStatus, compact = false }) {
               </div>
             ) : null}
           </div>
-          <div className="extension-scan-stage-row" aria-label="Extension scan stages">
+          <div className="extension-scan-stage-row" role="group" aria-label="Extension scan stages">
             {stages.map((stage) => (
               <span className={`extension-scan-stage ${stage.state}`} key={stage.key}>
                 <strong>{stage.label}</strong>
@@ -1943,7 +1952,7 @@ function ExtensionScanReceipt({ connectorStatus, compact = false }) {
           </span>
         ) : null}
       </div>
-      <div className="extension-scan-stage-row" aria-label="Extension scan stages">
+      <div className="extension-scan-stage-row" role="group" aria-label="Extension scan stages">
         {stages.map((stage) => (
           <span className={`extension-scan-stage ${stage.state}`} key={stage.key}>
             <strong>{stage.label}</strong>
@@ -2400,7 +2409,7 @@ function BoardCard({ run, historical, onDetails, onDone, onQuickAction, onIgnore
           {opened ? <Check size={17} /> : <ExternalLink size={17} />}
           {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
         </a>
-        <div className="quick-actions" aria-label="Quick outcome actions">
+        <div className="quick-actions" role="group" aria-label="Quick outcome actions">
           {quickActions.map((action) => (
             <button
               className={`quick-action ${action.toLowerCase()}${isRecommendedQuickAction(result, action) ? " recommended" : ""}`}
@@ -2504,6 +2513,8 @@ function ChannelGroup({
 }
 
 function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving, opened, onStudioOpen }) {
+  const day = ["watching", "uncovered"].includes(run.queueStatus) && !run.finishEventAt && !run.effectiveFinishDate
+    ? testDay(run.startDate) : 0;
   const result = cardResult(run);
   const channel = displayChannel(run);
   const quickActions = quickActionOptions(run);
@@ -2533,7 +2544,9 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
           >
             <InfoIcon size={14} />
           </button>
-          <span className="date-pill">{cardSignalDateLabel(run)}</span>
+          <span className={day ? "date-pill day-pill" : "date-pill"} style={{ "--day": day / TEST_DAYS }}>
+            {day ? `Day ${day} of ${TEST_DAYS}` : cardSignalDateLabel(run)}
+          </span>
         </span>
       </div>
       <div className="card-badges">
@@ -2575,7 +2588,7 @@ function TestCard({ run, onDetails, onDone, onQuickAction, onIgnore, quickSaving
             {opened ? <Check size={18} /> : <ExternalLink size={18} />}
             {opened ? "Opened Studio" : run.videoId ? "Open Studio" : run.youtubeChannelId ? "Open channel" : "Open Studio home"}
           </a>
-          <div className="quick-actions" aria-label="Quick outcome actions">
+          <div className="quick-actions" role="group" aria-label="Quick outcome actions">
             {quickActions.map((action) => (
               <button
                 className={`quick-action ${action.toLowerCase()}${isRecommendedQuickAction(result, action) ? " recommended" : ""}`}
@@ -2831,7 +2844,7 @@ function DoneModal({ run, initialAction = "", onClose, onDone }) {
   return (
     <DetectorDialog onClose={onClose} busy={busy} label="Record outcome">
       <div className="modal">
-        <button className="icon-button modal-close" disabled={busy} onClick={onClose} title="Close modal">
+        <button className="icon-button modal-close" disabled={busy} onClick={onClose} aria-label="Close" title="Close">
           <X size={18} />
         </button>
         <p className="eyebrow">Record outcome</p>
@@ -2888,7 +2901,7 @@ function MissedNotificationModal({ scanChannels, viewChannel, scanType, onClose,
   return (
     <DetectorDialog onClose={onClose} busy={busy} label="Import notifications">
       <div className="modal missed-notification-modal">
-        <button className="icon-button modal-close" disabled={busy} onClick={onClose} title="Close modal">
+        <button className="icon-button modal-close" disabled={busy} onClick={onClose} aria-label="Close" title="Close">
           <X size={18} />
         </button>
         <p className="eyebrow">Missed finish signals</p>

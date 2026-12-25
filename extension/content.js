@@ -2,7 +2,7 @@ const MIN_TEXT_LENGTH = 18;
 const MAX_TEXT_LENGTH = 700;
 const MAX_EVENTS = 60;
 globalThis.__youtubeAbTestsConnectorLoaded = true;
-globalThis.__youtubeAbTestsConnectorVersion = "2.2.2";
+globalThis.__youtubeAbTestsConnectorVersion = "2.2.6";
 let suppressPagePush = false;
 const PARSER_VERSION = "structured-notifications-v2";
 const DEFAULT_RUNTIME_CONFIG = {
@@ -533,9 +533,24 @@ function visibleTestReport(videoId) {
     if (!range) continue;
     const type = (header[1] || header[2]).toLowerCase();
     const rawText = type + " test finished. Ran from " + range[1] + " to " + range[2] + ". " + header[3] + ".";
-    reports.set(rawText, { rawText, type, start: range[1], end: range[2] });
+    reports.set(rawText, { rawText, type, start: range[1], end: range[2],
+      shares: reportShares(text.slice(header[0].length, range.index)) });
   }
   return reports.size === 1 ? [...reports.values()][0] : null;
+}
+
+// Each option is its title (none for thumbnails) and one percentage. YouTube shows a dash without enough data.
+// Anything that is not one complete split of 100% is left for the reviewer to read.
+function reportShares(body) {
+  const shares = [];
+  const rest = body.replace(/watch time share|now visible to all viewers/gi, " ")
+    .replace(/(.*?)(\d{1,3}(?:[.,]\d+)?)\s?%/g, (_, title, share) => {
+      shares.push({ title: collapseText(title), share: Number((share.replace(",", ".") / 100).toFixed(4)) });
+      return "";
+    });
+  const labels = (body.match(/watch time share/gi) || []).length;
+  const total = shares.reduce((sum, item) => sum + item.share, 0);
+  return !rest.trim() && shares.length === labels && labels <= 3 && Math.abs(total - 1) <= 0.015 ? shares : undefined;
 }
 
 function collectStudioPageStatusEvents(channel, reportsOnly = false) {
@@ -548,6 +563,7 @@ function collectStudioPageStatusEvents(channel, reportsOnly = false) {
       testType: report.type, explicitTestType: report.type, runStartText: report.start, runEndText: report.end,
       notificationId: "page:" + videoId + ":" + report.type + ":" + stableTextId(report.rawText),
       rawText: report.rawText, url: location.href, videoId, channel, channelId,
+      ...(report.shares && { reportShares: report.shares }),
       detectedOutcome: detectNotificationOutcome(report.rawText), observedAt: new Date().toISOString() }];
   }
   const events = [];

@@ -39,6 +39,14 @@ Set `DATABASE_URL` in `.env.local` to enable saved team state. `SESSION_SECRET` 
 - [Developer reference](docs/REFERENCE.md) — workflow details and relevant limits.
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Usage and licensing](USAGE.md).
 
+## After the decision
+
+YouTube keeps option A when it declares no winner, so a B or C decision still needs a manual change in Studio. Review says so before you save and copies the chosen title. History then compares each decided title with the public title from the latest scan and lists the ones that are not live. Thumbnails are shown side by side for a check by eye.
+
+Opening a finished test report in Studio also sends its watch-time shares to Review, matched to A/B/C by title. Shares already in the sheet always win. Reports that do not add up to 100% are ignored.
+
+**Insights** shows, per channel, how many tests ended without an answer and how often B beats A, plus which title patterns do better inside the same test. Every rate has its sample size and likely range. With fewer than ten tests no conclusion is shown.
+
 ## Review outcomes
 
 The focused Review panel offers A/B/C, Not enough viewers / views, Not enough impressions, Not enough data, Performed similarly, No clear winner, Kept current, and Retest later. C appears when C evidence exists. Specific no-winner reasons retain the existing `NO_CLEAR` decision category and are saved in the action note, shown in History, and available when correcting a decision. Old combined no-clear decisions keep their original label. Include reviewer notes in an export to include the specific reason. No existing records or database schema are rewritten.

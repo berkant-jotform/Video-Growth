@@ -1,0 +1,75 @@
+.insights { container: insights / inline-size; display: grid; gap: 28px; font-variant-numeric: tabular-nums; }
+.insights-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px 32px; flex-wrap: wrap; }
+.insights-head > div { flex: 1 1 420px; }
+.insights-head h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 6px; font-size: 24px; }
+.insights p { max-width: 78ch; margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.insights-head label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+.insights-head select { min-height: 40px; }
+.insight-section { display: grid; gap: 8px; }
+.insight-section h2 { margin: 0; font-size: 18px; }
+
+.insight-table { width: 100%; table-layout: fixed; margin-top: 6px; border-collapse: collapse; font-size: 14px; }
+.insight-table :is(th, td) { padding: 9px 12px; border-top: 1px solid var(--border); text-align: left; font-weight: 400; vertical-align: middle; }
+.insight-table thead th { border-top: 0; padding-block: 0 6px; color: var(--muted); font-size: 12px; }
+.insight-table tbody th { font-weight: 600; }
+.insight-table tbody tr:hover { background: var(--surface); }
+.insight-table th:nth-child(1) { width: 22%; }
+.insight-table th:nth-child(2) { width: 42%; }
+.insight-table td:nth-child(3) small { display: block; color: var(--muted); font-size: 12px; }
+.insight-table td svg { vertical-align: -3px; }
+.insight-table :is(.unclear, .few) td:nth-child(4) { color: var(--muted); }
+
+.insight-axis { display: flex; justify-content: space-between; }
+.insight-axis i { width: 0; display: flex; justify-content: center; white-space: nowrap; font-style: normal; }
+.insight-axis, .insight-plot { margin-inline: 16px; }
+.insight-plot {
+  --ink: var(--blue);
+  position: relative;
+  display: block;
+  height: 20px;
+  background: linear-gradient(var(--border), var(--border)) 50% 0 / 1px 100% no-repeat;
+}
+:is(.unclear, .few) .insight-plot { --ink: var(--muted); }
+.insight-plot::before, .insight-plot::after { content: ""; position: absolute; background: var(--ink); }
+.insight-plot::before { top: 9px; height: 2px; left: calc(var(--low) * 1%); width: calc((var(--high) - var(--low)) * 1%); }
+.insight-plot::after {
+  top: 5px;
+  left: calc(var(--rate) * 1%);
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+.insight-guess { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 12px; margin-top: 6px; }
+.insight-guess button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 76px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.4;
+  text-align: left;
+}
+.insight-guess button:hover:not(:disabled) { border-color: var(--blue); }
+.insight-guess button[aria-pressed="true"] { border-color: var(--text); }
+.insight-guess button.best { border-color: var(--green); background: color-mix(in srgb, var(--green) 9%, var(--surface)); }
+.insight-guess strong { font-size: 18px; }
+.insight-score { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; font-size: 14px; }
+
+@container insights (max-width: 720px) {
+  .insight-table thead { display: none; }
+  .insight-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding-block: 10px; border-top: 1px solid var(--border); }
+  .insight-table :is(th, td) { padding: 3px 4px; border: 0; }
+  .insight-table tbody th:nth-child(1) { width: auto; }
+  .insight-table td:nth-child(2) { grid-area: 2 / 1 / 3 / -1; }
+  .insight-table td:nth-child(3) { text-align: right; }
+  .insight-table td:nth-child(4) { grid-column: 1 / -1; }
+}

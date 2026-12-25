@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { BellRing, BellOff, Bell, ChevronDown, History, ListChecks, LogOut, Moon, Puzzle, Settings, SlidersHorizontal, Sun, Upload, Youtube } from "lucide-react";
+import { BarChart3, BellRing, BellOff, Bell, ChevronDown, History, ListChecks, LogOut, Moon, Puzzle, Settings, SlidersHorizontal, Sun, Upload, Youtube } from "lucide-react";
+import { forgetInbox } from "@/lib/saved-inbox.mjs";
 
 const THEME_STORAGE_KEY = "youtube-ab-tests-theme";
 
@@ -12,7 +13,8 @@ export default function AppShell({ session, active, children }) {
   const primaryNav = [
     { href: "/", label: "Detector", key: "detector", icon: Youtube },
     { href: "/review", label: "Review", key: "review", icon: ListChecks },
-    { href: "/history", label: "History", key: "history", icon: History }
+    { href: "/history", label: "History", key: "history", icon: History },
+    { href: "/insights", label: "Insights", key: "insights", icon: BarChart3 }
   ];
   const manageNav = [
     { href: "/uploads", label: "Uploads", key: "uploads", icon: Upload },
@@ -155,6 +157,7 @@ export default function AppShell({ session, active, children }) {
               try {
                 const response = await fetch("/api/access/logout", { method: "POST", signal: AbortSignal.timeout(10000) });
                 if (!response.ok) throw new Error();
+                await forgetInbox();
                 window.location.replace("/login");
               } catch {
                 setLeaving(false);

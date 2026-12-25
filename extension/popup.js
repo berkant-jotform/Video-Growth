@@ -1,4 +1,4 @@
-import { channelKey, monitoringScope, watcherId } from "./reliability-core.js";
+import { channelKey, monitoringScope, offlineReviewSnapshot, watcherId } from "./reliability-core.js";
 
 const $ = id => document.getElementById(id);
 const send = message => chrome.runtime.sendMessage(message);
@@ -27,9 +27,10 @@ function receiptState(scan, receipt) {
   if (!Number.isFinite(elapsed) || elapsed < -60000 || elapsed >= 3 * 3600000) return "Stale";
   if (!scan.scanId || receipt.scanId !== scan.scanId || !receipt.expectedChannelId ||
       receipt.expectedChannelId !== receipt.observedChannelId || receipt.readVerified !== true ||
-      !["rows", "empty", "accessibility"].includes(receipt.readMethod) ||
-      receipt.status !== "checked" || receipt.committed !== true ||
-      receipt.error || receipt.deferred || receipt.queued || receipt.truncated) return "Partial";
+      !["rows", "empty", "accessibility"].includes(receipt.readMethod) || receipt.truncated) return "Partial";
+  if (scan.diagnosis?.code === "offline_capture" && receipt.committed === false) return "Read locally";
+  if (receipt.status !== "checked" || receipt.committed !== true ||
+      receipt.error || receipt.deferred || receipt.queued) return "Partial";
   const scope = receipt.scope?.testType || scan.scope?.testType || "all";
   if (scope !== "all") return scope === "title" ? "Titles only" : "Scoped";
   return "Verified";
@@ -66,7 +67,7 @@ function drawChannels(rows, progress) {
   $("watcherButtons").replaceChildren(...rows.map(row => {
     const line = node("div", "", "channel");
     const info = node("div", "");
-    const last = row.status === "Verified" ? " · " + time(row.receipt.checkedAt) :
+    const last = ["Verified", "Read locally"].includes(row.status) ? " · " + time(row.receipt.checkedAt) :
       row.receipt ? " · Last verified: " + time(row.lastVerified) : "";
     let detail = row.open ? "Tab open" : row.unknown ? "Tab unknown" : row.valid ? "Tab closed" : "Not configured";
     if (row.open && row.status === "Verified" && row.receipt.candidates === 0) detail = "No A/B finishes found";
@@ -88,6 +89,27 @@ function drawChannels(rows, progress) {
       button.onclick = () => perform({ type: "open-watcher-tabs", targets: [row.target], onlyMissing: true }, "Opening Studio and checking channels...");
       line.append(button);
     }
+    return line;
+  }));
+}
+
+// Finishes stay readable here while the dashboard is down.
+async function drawQueued(count) {
+  $("queued").hidden = !count;
+  if (!count) return;
+  const { pendingConnectorEvents } = await chrome.storage.local.get(["pendingConnectorEvents"]);
+  const { events } = await offlineReviewSnapshot(pendingConnectorEvents);
+  $("queuedList").replaceChildren(...events.map(event => {
+    const line = node("div", "", "channel");
+    const info = node("div", "");
+    const title = node(event.videoId ? "a" : "strong", event.title || event.rawText);
+    if (event.videoId) {
+      title.href = "https://studio.youtube.com/video/" + event.videoId + "/edit";
+      title.target = "_blank";
+    }
+    info.append(title, node("small", [event.channel, event.type === "unknown" ? "" : event.type,
+      event.outcome.replaceAll("_", " ")].filter(Boolean).join(" · ")));
+    line.append(info);
     return line;
   }));
 }
@@ -173,6 +195,8 @@ async function render() {
     drawChannels(rows);
     drawLog(scan, local);
     const pending = control.pending || {};
+    $("exportPending").hidden = !pending.count;
+    drawQueued(pending.count).catch(() => {});
     $("summary").textContent = [
       pending.count && pending.count + " awaiting delivery",
       pending.unscopedCount && pending.unscopedCount + " held without scope",
@@ -180,10 +204,19 @@ async function render() {
     ].filter(Boolean).join(" · ");
     if (active) {
       showProgress(control.progress);
-    } else if (!configured || !config || config.ok === false) {
-      health(configured ? "Dashboard unavailable" : "Connect your browser",
-        configured ? config?.error || "Could not load channels." : "No dashboard connection configured.",
+    } else if (configured && config?.code === "database_quota_exceeded") {
+      health("Dashboard quota reached",
+        scan.diagnosis?.code === "offline_capture" ? scan.diagnosis.message : config.offlineCapture
+          ? "Keep Studio open. Captured finishes wait for automatic delivery."
+          : "No saved Studio channel scope is available for offline capture.",
+        "offline-scan", "Check open tabs", "warn");
+    } else if (!configured || config?.code === "connection_rejected") {
+      health("Connect your browser",
+        configured ? config.error : "No dashboard connection configured.",
         "settings", "Connection settings", "warn");
+    } else if (!config || config.ok === false) {
+      health("Dashboard unavailable", config?.error || "Could not load channels.",
+        "refresh", "Retry status", "warn");
     } else if (missingPrimary) {
       health("Primary channel missing", "Choose a current channel on the dashboard's Extension page.",
         "settings", "Connection settings", "warn");
@@ -219,7 +252,7 @@ async function render() {
 
 function resultText(type, result) {
   const scan = result?.scan || result;
-  if (scan?.diagnosis?.code === "scope") return scan.diagnosis.message;
+  if (["scope", "offline_capture"].includes(scan?.diagnosis?.code)) return scan.diagnosis.message;
   if (scan?.receipts?.length) {
     const verified = scan.receipts.filter(item => receiptState(scan, item) === "Verified").length;
     const sum = key => scan.receipts.reduce((total, item) => total + Number(item[key] || 0), 0);
@@ -242,7 +275,9 @@ async function perform(message, text, tool = false) {
   try {
     const response = await send(message);
     await render();
-    output.textContent = resultText(message.type, response);
+    if (tool || (response?.scan || response)?.diagnosis?.code !== "offline_capture") {
+      output.textContent = resultText(message.type, response);
+    }
   } catch (error) {
     await render();
     output.textContent = error.message || "Action failed.";
@@ -259,6 +294,7 @@ $("smartStart").onclick = () => {
   const action = $("smartStart").dataset.action;
   if (action === "settings") return chrome.runtime.openOptionsPage();
   if (action === "refresh") return render();
+  if (action === "offline-scan") return perform({ type: "scan-studio-tab", userInitiated: true, openTabsOnly: true }, "Checking open tabs...");
   if (action === "open") return perform({ type: "open-watcher-tabs", targets: missing, onlyMissing: true }, "Opening Studio and checking channels...");
   return perform({ type: "scan-studio-tab", userInitiated: true }, "Checking Studio notifications...");
 };
@@ -266,6 +302,27 @@ $("scan").onclick = () => perform({ type: "scan-studio-tab", userInitiated: true
 $("openNotifications").onclick = () => perform({ type: "open-notification-page" }, "Opening YouTube...", true);
 $("deepScan").onclick = () => perform({ type: "deep-scan-active-videos" }, "Checking active test pages...", true);
 $("heartbeat").onclick = () => perform({ type: "send-heartbeat" }, "Testing connection...", true);
+$("exportPending").onclick = async () => {
+  const output = $("toolStatus");
+  try {
+    const { pendingConnectorEvents } = await chrome.storage.local.get(["pendingConnectorEvents"]);
+    const snapshot = await offlineReviewSnapshot(pendingConnectorEvents);
+    if (!snapshot.events.length) {
+      output.textContent = "No queued finishes to download.";
+      return;
+    }
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "video-growth-queued-finishes-" + snapshot.exportedAt.slice(0, 10) + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    output.textContent = snapshot.events.length + " local finishes exported. The delivery queue is unchanged.";
+  } catch {
+    output.textContent = "Could not download queued finishes. The delivery queue is unchanged.";
+  }
+};
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.studioProgress?.newValue) {

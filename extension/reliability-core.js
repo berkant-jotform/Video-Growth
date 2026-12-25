@@ -1,4 +1,4 @@
-export const EXTENSION_VERSION = "2.2.2";
+export const EXTENSION_VERSION = "2.2.6";
 export const PARSER_VERSION = "structured-notifications-v2";
 
 export const EXTENSION_CAPABILITIES = Object.freeze({
@@ -38,6 +38,29 @@ export function stableEventKey(event = {}) {
   return JSON.stringify(["v2", channel, event.videoId || "", event.testType || "",
     normalizeNotificationText(event.rawText || event.text || event.videoTitle || id),
     normalizeOutcome(event.detectedOutcome), event.occurredAt || estimate]);
+}
+
+// An offline review export is not a replay payload or a browser backup.
+export async function offlineReviewSnapshot(queue, now = new Date()) {
+  const entries = new Map();
+  const short = (value, limit) => typeof value === "string" ? value.trim().slice(0, limit) : "";
+  for (const item of (Array.isArray(queue) ? queue : []).slice(0, 1000)) {
+    const event = item?.event;
+    const rawText = short(event?.rawText, 700);
+    if (!rawText || !/^UC[\w-]{22}$/.test(event?.channelId || "")) continue;
+    const key = short(item.key, 2000) || stableEventKey(event);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    const id = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
+    if (entries.has(id)) continue;
+    entries.set(id, {
+      id, channelId: event.channelId, channel: short(event.channel, 120),
+      title: short(event.videoTitle, 240), videoId: /^[\w-]{11}$/.test(event.videoId || "") ? event.videoId : "",
+      type: ["title", "thumbnail"].includes(event.testType) ? event.testType : "unknown",
+      rawText, outcome: short(event.detectedOutcome, 80),
+      observedAt: short(event.observedAt || item.queuedAt, 32)
+    });
+  }
+  return { format: "video-growth-offline-finishes-v1", exportedAt: now.toISOString(), events: [...entries.values()] };
 }
 
 export function normalizeNotificationText(value) {

@@ -255,3 +255,19 @@ test("export-only video context parses duration and current video status", async
     globalThis.fetch = originalFetch;
   }
 });
+
+test("a failed YouTube batch is not reported as a private or deleted video", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => /[?&]id=lost/.test(url)
+    ? { ok: true, json: async () => ({ items: [] }) } : { ok: false, status: 403 };
+  try {
+    const failed = { videoId: "quota-video", troubles: [] };
+    await enrichWithYouTubeMetadata([failed], { youtubeApiKey: "test-key" });
+    assert.deepEqual(failed.troubles.map(item => item.code), ["youtube_check_failed"]);
+    const lost = { videoId: "lost-video", troubles: [] };
+    await enrichWithYouTubeMetadata([lost], { youtubeApiKey: "test-key" });
+    assert.deepEqual(lost.troubles.map(item => item.code), ["youtube_video_unavailable"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

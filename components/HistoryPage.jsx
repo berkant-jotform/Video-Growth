@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Download, ExternalLink, History, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock3, Download, ExternalLink, History, Pencil, RefreshCw, Search, Undo2, Users, X } from "lucide-react";
 import AppShell from "@/components/AppShell.jsx";
 import { CASE_ACTIONS } from "@/lib/case-review.mjs";
 import { resultDisplayLabel } from "@/lib/result-semantics.mjs";
@@ -20,6 +20,7 @@ export default function HistoryPage({ session }) {
   const [channel, setChannel] = useState("all");
   const [action, setAction] = useState("all");
   const [testType, setTestType] = useState("all");
+  const [onlyNotLive, setOnlyNotLive] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [correcting, setCorrecting] = useState("");
@@ -87,9 +88,10 @@ export default function HistoryPage({ session }) {
   const filterOptions = useMemo(() => historyFilterOptions(items), [items]);
   const channels = filterOptions.channels;
   const actions = filterOptions.actions;
+  const notLive = useMemo(() => items.filter((item) => item.live?.state === "not_live"), [items]);
   const filtered = useMemo(
-    () => filterHistoryItems(items, filters),
-    [items, filters]
+    () => filterHistoryItems(onlyNotLive ? notLive : items, filters),
+    [items, filters, notLive, onlyNotLive]
   );
   const reviewerCount = useMemo(
     () => new Set(items.map((item) => item.action?.actorName).filter(Boolean)).size,
@@ -99,7 +101,8 @@ export default function HistoryPage({ session }) {
     Boolean(search.trim()),
     channel !== "all",
     action !== "all",
-    testType !== "all"
+    testType !== "all",
+    onlyNotLive
   ].filter(Boolean).length;
 
   useEffect(() => {
@@ -129,6 +132,7 @@ export default function HistoryPage({ session }) {
     setChannel("all");
     setAction("all");
     setTestType("all");
+    setOnlyNotLive(false);
   }
 
   async function saveCorrection(item) {
@@ -228,7 +232,7 @@ export default function HistoryPage({ session }) {
               <button
                 className="primary-button history-export-button"
                 type="button"
-                onClick={() => setExportOpen(true)}
+                onClick={() => { setOnlyNotLive(false); setExportOpen(true); }}
                 disabled={loading || saving || Boolean(loadError) || Boolean(correcting)}
                 title="Export tests and analysis data"
               >
@@ -271,6 +275,12 @@ export default function HistoryPage({ session }) {
           </div>
           <div className="history-filter-feedback" role="status">
             <span><strong>{filtered.length}</strong> matching action{filtered.length === 1 ? "" : "s"}</span>
+            {notLive.length || onlyNotLive ? (
+              <button className="history-not-live" type="button" aria-pressed={onlyNotLive}
+                onClick={() => setOnlyNotLive(!onlyNotLive)}>
+                <AlertTriangle size={15} /> {notLive.length} chosen title{notLive.length === 1 ? " is" : "s are"} not live
+              </button>
+            ) : null}
             {activeFilterCount ? (
               <button className="quiet-button compact-button" type="button" onClick={clearFilters}>
                 <X size={14} />
@@ -312,6 +322,7 @@ export default function HistoryPage({ session }) {
                 </div>
                 <h3>{item.videoTitle || item.currentYoutubeTitle || item.videoId || "Untitled test"}</h3>
                 <p>{item.videoId || "Video ID unavailable"}</p>
+                <LiveCheck item={item} />
                 {item.caseId && <details className="fc-history">
                   <summary>Case details</summary>
                   <p>Case: {item.caseId}</p>
@@ -410,6 +421,29 @@ export default function HistoryPage({ session }) {
       ) : null}
     </AppShell>
   );
+}
+
+function LiveCheck({ item }) {
+  const { live, options, action: { action: choice } } = item;
+  if (!live) return null;
+  if (live.state === "compare") {
+    const chosen = item.thumbnailPreviews?.[choice];
+    if (!chosen || !item.currentYoutubeThumbnailUrl) return null;
+    return (
+      <div className="history-live compare">
+        <figure><img src={chosen} alt="" loading="lazy" /><figcaption>Chosen: {choice}</figcaption></figure>
+        <figure><img src={item.currentYoutubeThumbnailUrl} alt="" loading="lazy" /><figcaption>On YouTube</figcaption></figure>
+        <span>Do they match? If not, set {choice} in Studio.</span>
+      </div>
+    );
+  }
+  const [Icon, text] = {
+    live: [CheckCircle2, `${choice} is live on YouTube`],
+    not_live: [AlertTriangle, `${choice} is not live. YouTube shows ${live.shows}: “${options[live.shows]}”. Change it in Studio.`],
+    changed: [History, `YouTube now shows another title: “${item.currentYoutubeTitle}”`],
+    pending: [Clock3, "The next scan checks if this is live"]
+  }[live.state];
+  return <div className={`history-live ${live.state}`}><Icon size={15} /><span>{text}</span></div>;
 }
 
 function HistoryOutcome({ action }) {
